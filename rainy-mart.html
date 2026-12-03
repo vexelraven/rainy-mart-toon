@@ -1,0 +1,2321 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>雨夜便利店街角</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #05070b; }
+  canvas#gl { display: block; width: 100%; height: 100%; cursor: grab; touch-action: none; }
+  canvas#gl:active { cursor: grabbing; }
+  /* 入场时的黑场过渡（非界面元素） */
+  #fade {
+    position: fixed; inset: 0; background: #04060a; z-index: 5;
+    pointer-events: none; opacity: 1; transition: opacity 1.6s ease;
+  }
+  /* 仅在 WebGL 不可用时出现的兜底提示 */
+  #fatal {
+    display: none; position: fixed; inset: 0; z-index: 9; place-items: center;
+    background: #070a10; color: #c8d6e6; font: 15px/1.9 "Microsoft YaHei", system-ui, sans-serif;
+    text-align: center; padding: 24px;
+  }
+  #fatal.show { display: grid; }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div id="fade"></div>
+<div id="fatal"><div>此浏览器无法初始化 WebGL2。<br>请使用最新版 Chrome / Edge 打开本页面。</div></div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
+import { Reflector } from 'three/addons/objects/Reflector.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+
+/* =====================================================================
+   雨夜便利店街角 · 三渲二微缩场景
+   结构：
+     0  基础工具 / 确定性随机
+     1  渲染管线（WebGL2 / 泛光 / 调色）
+     2  环境光照与程序化环境贴图
+     3  材质与描边系统
+     4  画布贴图工厂（招牌、贩卖机、海报、地砖……）
+     5  底座 / 道路 / 人行道
+     6  便利店建筑、室内、雨棚、自动门
+     7  街角道具（贩卖机、自行车、垃圾桶、护栏、电线杆……）
+     8  背景公寓楼
+     9  雨、涟漪、滴水等动态氛围
+    10  入场组装动画与渲染循环
+   ===================================================================== */
+
+const D2R = Math.PI / 180;
+const canvas = document.getElementById('gl');
+
+/* ---------------------------------------------------------------------
+   0. 确定性随机（保证每次渲染构图一致）
+   ------------------------------------------------------------------ */
+let _seed = 20241202;
+function rnd() { _seed = (_seed * 16807) % 2147483647; return (_seed - 1) / 2147483646; }
+function rrange(a, b) { return a + (b - a) * rnd(); }
+function pick(arr) { return arr[Math.floor(rnd() * arr.length) % arr.length]; }
+const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+const smooth = (t) => { t = clamp(t, 0, 1); return t * t * (3 - 2 * t); };
+
+/* ---------------------------------------------------------------------
+   1. 渲染管线
+   ------------------------------------------------------------------ */
+let renderer;
+try {
+  renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance', alpha: false });
+} catch (e) {
+  document.getElementById('fatal').classList.add('show');
+  throw e;
+}
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 0.95;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+
+const scene = new THREE.Scene();
+scene.fog = new THREE.FogExp2(0x0b1522, 0.0165);
+
+const camera = new THREE.PerspectiveCamera(33, window.innerWidth / window.innerHeight, 0.1, 200);
+camera.position.set(14.7, 13.1, 16.4);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.target.set(0.15, 0.9, 0.15);
+controls.enableDamping = true;
+controls.dampingFactor = 0.055;
+controls.rotateSpeed = 0.62;
+controls.zoomSpeed = 0.8;
+controls.panSpeed = 0.7;
+controls.screenSpacePanning = true;
+controls.minDistance = 9;
+controls.maxDistance = 40;
+controls.minPolarAngle = 0.18;
+controls.maxPolarAngle = 1.47;          // 略低于 90°，避免镜头钻到底座下方
+controls.touches = { ONE: THREE.TOUCH.ROTATE, TWO: THREE.TOUCH.DOLLY_PAN };
+controls.update();
+
+/* 记录用户是否手动操作过镜头：竖屏自动取景只在未交互时生效 */
+let userInteracted = false;
+controls.addEventListener('start', () => { userInteracted = true; });
+const BASE_CAM_DIST = new THREE.Vector3(14.7, 13.1, 16.4).distanceTo(new THREE.Vector3(0.15, 0.9, 0.15));
+
+/* 后期：渲染 → 泛光 → 输出(色调映射) → 调色(暗角/颗粒/饱和) */
+const composer = new EffectComposer(renderer);
+composer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+composer.setSize(window.innerWidth, window.innerHeight);
+composer.addPass(new RenderPass(scene, camera));
+
+const bloom = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 0.34, 0.62, 1.0);
+composer.addPass(bloom);
+composer.addPass(new OutputPass());
+
+const GradeShader = {
+  uniforms: {
+    tDiffuse: { value: null },
+    uTime: { value: 0 },
+    uVignette: { value: 0.62 },
+    uGrain: { value: 0.028 },
+    uSat: { value: 1.06 },
+    uLift: { value: new THREE.Color(0x0a1830) }
+  },
+  vertexShader: `varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+  fragmentShader: `
+    uniform sampler2D tDiffuse; uniform float uTime, uVignette, uGrain, uSat; uniform vec3 uLift;
+    varying vec2 vUv;
+    float hash(vec2 p){ return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
+    void main(){
+      vec3 c = texture2D(tDiffuse, vUv).rgb;
+      float l = dot(c, vec3(0.299, 0.587, 0.114));
+      c = mix(vec3(l), c, uSat);
+      c += uLift * (1.0 - l) * 0.55;                       // 暗部偏冷蓝
+      vec2 q = vUv - 0.5;
+      float vig = smoothstep(0.86, 0.16, length(q * vec2(1.02, 0.92)));
+      c *= mix(1.0, vig, uVignette);
+      float g = hash(vUv * vec2(1440.0, 900.0) + fract(uTime) * 31.0);
+      c += (g - 0.5) * uGrain;
+      gl_FragColor = vec4(c, 1.0);
+    }`
+};
+const gradePass = new ShaderPass(GradeShader);
+composer.addPass(gradePass);
+
+/* ---------------------------------------------------------------------
+   2. 环境光照
+   ------------------------------------------------------------------ */
+const hemi = new THREE.HemisphereLight(0x4d6f9e, 0x080d15, 0.42);
+scene.add(hemi);
+
+const moon = new THREE.DirectionalLight(0x9fc4ff, 1.25);
+moon.position.set(7.5, 12, 8.5);
+moon.castShadow = true;
+moon.shadow.mapSize.set(2048, 2048);
+moon.shadow.camera.left = -7.5;
+moon.shadow.camera.right = 7.5;
+moon.shadow.camera.top = 7.5;
+moon.shadow.camera.bottom = -7.5;
+moon.shadow.camera.near = 1;
+moon.shadow.camera.far = 40;
+moon.shadow.bias = -0.0006;
+moon.shadow.normalBias = 0.022;
+scene.add(moon);
+
+const rim = new THREE.DirectionalLight(0x5d8fd6, 0.85);
+rim.position.set(-8, 6.5, -9);
+scene.add(rim);
+
+/* 便利店室内暖光 */
+const storeLightA = new THREE.PointLight(0xffc78e, 13, 7.5, 2);
+storeLightA.position.set(-1.6, 2.45, -0.7);
+scene.add(storeLightA);
+const storeLightB = new THREE.PointLight(0xffd8ab, 10.5, 7.5, 2);
+storeLightB.position.set(0.9, 2.4, 0.7);
+scene.add(storeLightB);
+
+/* 雨棚下的暖光 */
+const plinthFill = new THREE.PointLight(0xffbe8a, 2.2, 10, 2);
+plinthFill.position.set(2.2, 0.35, 8.4);
+plinthFill.userData.noAssemble = true;
+scene.add(plinthFill);
+const canopyLight = new THREE.PointLight(0xffb066, 7.5, 6.5, 2);
+canopyLight.position.set(-0.4, 2.2, 2.0);
+scene.add(canopyLight);
+
+/* 路灯（暖黄，向下，光池落在湿路面上） */
+const lampLight = new THREE.SpotLight(0xffb877, 95, 18, 0.9, 0.88, 2);
+lampLight.position.set(3.1, 4.36, -3.0);
+lampLight.target.position.set(3.3, 0, 1.2);
+scene.add(lampLight, lampLight.target);
+
+/* 贩卖机冷白溢光 */
+const vendLight = new THREE.PointLight(0xbfe4ff, 4.5, 4.5, 2);
+vendLight.position.set(2.3, 1.15, -0.2);
+scene.add(vendLight);
+
+/* 街角入口的暖光（让切角玻璃门内侧亮起来） */
+const entryLight = new THREE.PointLight(0xffc78e, 4.5, 4.5, 2);
+entryLight.position.set(0.55, 2.1, 0.55);
+scene.add(entryLight);
+
+/* 小巷里的裸灯泡 */
+const alleyLight = new THREE.PointLight(0xff8f45, 6, 4.5, 2);
+alleyLight.position.set(-5.1, 2.2, 1.0);
+scene.add(alleyLight);
+
+/* ---------------------------------------------------------------------
+   2.1 程序化环境贴图（给湿地面 / 玻璃 / 金属提供柔和反射）
+   ------------------------------------------------------------------ */
+function makeEnvMap() {
+  const c = document.createElement('canvas');
+  c.width = 1024; c.height = 512;
+  const g = c.getContext('2d');
+  const sky = g.createLinearGradient(0, 0, 0, 512);
+  sky.addColorStop(0.0, '#3d5a7d');
+  sky.addColorStop(0.42, '#22344c');
+  sky.addColorStop(0.60, '#101a28');
+  sky.addColorStop(1.0, '#05080d');
+  g.fillStyle = sky; g.fillRect(0, 0, 1024, 512);
+  // 地平线附近的暖色灯雾
+  const blobs = [
+    [560, 300, 150, 'rgba(255,168,84,0.55)'],
+    [740, 320, 110, 'rgba(255,196,120,0.35)'],
+    [300, 312, 120, 'rgba(120,190,255,0.25)'],
+    [900, 330, 90, 'rgba(255,120,90,0.22)']
+  ];
+  for (const [x, y, r, col] of blobs) {
+    const rg = g.createRadialGradient(x, y, 0, x, y, r);
+    rg.addColorStop(0, col); rg.addColorStop(1, 'rgba(0,0,0,0)');
+    g.fillStyle = rg; g.fillRect(x - r, y - r, r * 2, r * 2);
+  }
+  const t = new THREE.CanvasTexture(c);
+  t.mapping = THREE.EquirectangularReflectionMapping;
+  t.colorSpace = THREE.SRGBColorSpace;
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  const env = pmrem.fromEquirectangular(t).texture;
+  t.dispose(); pmrem.dispose();
+  return env;
+}
+const ENV = makeEnvMap();
+
+/* 背景：暗色摄影棚式渐变 */
+function makeBackdrop() {
+  const c = document.createElement('canvas');
+  c.width = 32; c.height = 512;
+  const g = c.getContext('2d');
+  const grad = g.createLinearGradient(0, 0, 0, 512);
+  grad.addColorStop(0.00, '#101a2a');
+  grad.addColorStop(0.40, '#0a111c');
+  grad.addColorStop(0.72, '#060a12');
+  grad.addColorStop(1.00, '#02040a');
+  g.fillStyle = grad; g.fillRect(0, 0, 32, 512);
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+}
+scene.background = makeBackdrop();
+
+/* ---------------------------------------------------------------------
+   3. 材质与描边
+   ------------------------------------------------------------------ */
+/* 三渲二分阶贴图：4 阶 */
+function makeGradientMap() {
+  const data = new Uint8Array([88, 150, 208, 255]);
+  const tex = new THREE.DataTexture(data, 4, 1, THREE.RedFormat);
+  tex.minFilter = THREE.NearestFilter;
+  tex.magFilter = THREE.NearestFilter;
+  tex.generateMipmaps = false;
+  tex.needsUpdate = true;
+  return tex;
+}
+const GRAD = makeGradientMap();
+
+function toon(color, opts = {}) {
+  return new THREE.MeshToonMaterial(Object.assign({ color, gradientMap: GRAD }, opts));
+}
+function std(color, roughness = 0.5, metalness = 0.0, opts = {}) {
+  return new THREE.MeshStandardMaterial(Object.assign({
+    color, roughness, metalness, envMap: ENV, envMapIntensity: 1.0
+  }, opts));
+}
+function glowMat(color, opacity = 1.0) {
+  return new THREE.MeshBasicMaterial({ color, transparent: opacity < 1, opacity });
+}
+
+/* 描边：反向外壳，沿法线在视空间按“像素”扩张，保证远近粗细一致 */
+const outlineMaterials = [];
+function makeOutlineMaterial(px) {
+  const mat = new THREE.ShaderMaterial({
+    uniforms: {
+      uThickness: { value: 0.0012 },
+      uColor: { value: new THREE.Color(0x080b11) }
+    },
+    vertexShader: `
+      uniform float uThickness;
+      void main(){
+        vec4 mv = modelViewMatrix * vec4(position, 1.0);
+        vec3 n = normalize(normalMatrix * normal);
+        mv.xyz += n * uThickness * max(-mv.z, 0.001);
+        gl_Position = projectionMatrix * mv;
+      }`,
+    fragmentShader: `uniform vec3 uColor; void main(){ gl_FragColor = vec4(uColor, 1.0); }`,
+    side: THREE.BackSide
+  });
+  mat.userData.px = px;
+  outlineMaterials.push(mat);
+  return mat;
+}
+const outlineCache = new Map();
+function outlineOf(px) {
+  const key = px.toFixed(2);
+  if (!outlineCache.has(key)) outlineCache.set(key, makeOutlineMaterial(px));
+  return outlineCache.get(key);
+}
+function outline(mesh, px = 1.5) {
+  const o = new THREE.Mesh(mesh.geometry, outlineOf(px));
+  o.castShadow = false;
+  o.receiveShadow = false;
+  o.renderOrder = -1;
+  mesh.add(o);
+  return mesh;
+}
+function updateOutlineScale() {
+  const h = renderer.domElement.height || window.innerHeight;
+  const perPx = 2 * Math.tan(camera.fov * D2R * 0.5) / h * 1.75;
+  for (const m of outlineMaterials) m.uniforms.uThickness.value = m.userData.px * perPx;
+}
+updateOutlineScale();
+
+/* ---------------------------------------------------------------------
+   3.1 常用几何工具
+   ------------------------------------------------------------------ */
+const geoCache = new Map();
+function boxGeo(w, h, d) {
+  const k = `b${w}_${h}_${d}`;
+  if (!geoCache.has(k)) geoCache.set(k, new THREE.BoxGeometry(w, h, d));
+  return geoCache.get(k);
+}
+function mesh(geo, material, x = 0, y = 0, z = 0, opts = {}) {
+  const m = new THREE.Mesh(geo, material);
+  m.position.set(x, y, z);
+  m.castShadow = opts.cast !== false;
+  m.receiveShadow = opts.receive !== false;
+  if (opts.ry) m.rotation.y = opts.ry;
+  if (opts.rx) m.rotation.x = opts.rx;
+  if (opts.rz) m.rotation.z = opts.rz;
+  return m;
+}
+function box(parent, w, h, d, material, x, y, z, opts = {}) {
+  const m = mesh(boxGeo(w, h, d), material, x, y, z, opts);
+  if (opts.outline) outline(m, opts.outline === true ? 1.5 : opts.outline);
+  if (parent) parent.add(m);
+  return m;
+}
+function rbox(parent, w, h, d, r, material, x, y, z, opts = {}) {
+  const m = mesh(new RoundedBoxGeometry(w, h, d, 3, r), material, x, y, z, opts);
+  if (opts.outline) outline(m, opts.outline === true ? 1.5 : opts.outline);
+  if (parent) parent.add(m);
+  return m;
+}
+/* 平面（默认水平放置） */
+function plane(parent, w, h, material, x, y, z, opts = {}) {
+  const m = mesh(new THREE.PlaneGeometry(w, h), material, x, y, z, { cast: false, receive: opts.receive !== false });
+  m.rotation.x = opts.flat === false ? 0 : -Math.PI / 2;
+  if (opts.ry) m.rotation.y = opts.ry;
+  if (opts.rz) m.rotation.z = opts.rz;
+  if (parent) parent.add(m);
+  return m;
+}
+
+/* 画布贴图工厂 */
+function canvasTexture(w, h, draw, opts = {}) {
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  const g = c.getContext('2d');
+  draw(g, w, h);
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.anisotropy = 8;
+  if (opts.repeat) {
+    t.wrapS = t.wrapT = THREE.RepeatWrapping;
+    t.repeat.set(opts.repeat[0], opts.repeat[1]);
+  }
+  t.needsUpdate = true;
+  return t;
+}
+function roundRect(g, x, y, w, h, r) {
+  g.beginPath();
+  g.moveTo(x + r, y);
+  g.arcTo(x + w, y, x + w, y + h, r);
+  g.arcTo(x + w, y + h, x, y + h, r);
+  g.arcTo(x, y + h, x, y, r);
+  g.arcTo(x, y, x + w, y, r);
+  g.closePath();
+}
+
+/* ---------------------------------------------------------------------
+   4. 画布贴图：沥青、人行道砖、路面漆、玻璃水痕、招牌……
+   ------------------------------------------------------------------ */
+function noiseFill(g, w, h, amount, size = 1, color = '255,255,255') {
+  for (let i = 0; i < amount; i++) {
+    g.fillStyle = `rgba(${color},${0.02 + rnd() * 0.06})`;
+    const s = size * (0.4 + rnd() * 1.6);
+    g.fillRect(rnd() * w, rnd() * h, s, s);
+  }
+}
+
+const asphaltTex = canvasTexture(512, 512, (g, w, h) => {
+  g.fillStyle = '#24272c'; g.fillRect(0, 0, w, h);
+  // 大块深浅斑驳
+  for (let i = 0; i < 90; i++) {
+    const x = rnd() * w, y = rnd() * h, r = 12 + rnd() * 70;
+    const rg = g.createRadialGradient(x, y, 0, x, y, r);
+    const v = 22 + Math.floor(rnd() * 22);
+    rg.addColorStop(0, `rgba(${v},${v + 2},${v + 5},${0.10 + rnd() * 0.22})`);
+    rg.addColorStop(1, 'rgba(0,0,0,0)');
+    g.fillStyle = rg; g.fillRect(x - r, y - r, r * 2, r * 2);
+  }
+  // 骨料颗粒
+  for (let i = 0; i < 5200; i++) {
+    const v = 34 + Math.floor(rnd() * 60);
+    g.fillStyle = `rgba(${v},${v + 1},${v + 3},${0.16 + rnd() * 0.4})`;
+    g.fillRect(rnd() * w, rnd() * h, 1 + rnd() * 1.6, 1 + rnd() * 1.6);
+  }
+  // 细裂缝
+  g.strokeStyle = 'rgba(12,14,17,0.5)'; g.lineWidth = 1.1;
+  for (let i = 0; i < 7; i++) {
+    g.beginPath();
+    let x = rnd() * w, y = rnd() * h;
+    g.moveTo(x, y);
+    for (let k = 0; k < 9; k++) { x += (rnd() - 0.5) * 34; y += rnd() * 26; g.lineTo(x, y); }
+    g.stroke();
+  }
+}, { repeat: [5, 5] });
+
+const walkTex = canvasTexture(512, 512, (g, w, h) => {
+  g.fillStyle = '#8e9299'; g.fillRect(0, 0, w, h);
+  const n = 4, s = w / n;
+  for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) {
+    const v = 132 + Math.floor(rnd() * 16);
+    g.fillStyle = `rgb(${v},${v + 2},${v + 5})`;
+    g.fillRect(i * s + 2, j * s + 2, s - 4, s - 4);
+  }
+  noiseFill(g, w, h, 2600, 1.6, '235,240,248');
+  g.strokeStyle = 'rgba(60,64,70,0.55)'; g.lineWidth = 2;
+  for (let i = 0; i <= n; i++) {
+    g.beginPath(); g.moveTo(i * s, 0); g.lineTo(i * s, h); g.stroke();
+    g.beginPath(); g.moveTo(0, i * s); g.lineTo(w, i * s); g.stroke();
+  }
+}, { repeat: [4, 4] });
+
+const paintTex = canvasTexture(256, 128, (g, w, h) => {
+  g.fillStyle = '#dfe3e6'; g.fillRect(0, 0, w, h);
+  for (let i = 0; i < 900; i++) {
+    g.fillStyle = `rgba(120,126,132,${0.05 + rnd() * 0.22})`;
+    g.fillRect(rnd() * w, rnd() * h, 1 + rnd() * 3, 1 + rnd() * 3);
+  }
+});
+
+const concreteTex = canvasTexture(256, 256, (g, w, h) => {
+  g.fillStyle = '#9a9ea4'; g.fillRect(0, 0, w, h);
+  noiseFill(g, w, h, 2200, 1.4, '250,250,252');
+  for (let i = 0; i < 22; i++) {
+    g.strokeStyle = `rgba(70,74,80,${0.05 + rnd() * 0.12})`;
+    g.lineWidth = 1;
+    g.beginPath(); g.moveTo(rnd() * w, rnd() * h); g.lineTo(rnd() * w, rnd() * h); g.stroke();
+  }
+}, { repeat: [2, 2] });
+
+/* 玻璃上的雨水流痕 */
+const streakTex = canvasTexture(512, 512, (g, w, h) => {
+  g.clearRect(0, 0, w, h);
+  for (let i = 0; i < 130; i++) {
+    const x = rnd() * w, len = 20 + rnd() * 150, y = rnd() * h;
+    const lw = 0.7 + rnd() * 2.0;
+    const grad = g.createLinearGradient(x, y, x, y + len);
+    grad.addColorStop(0, 'rgba(190,225,255,0)');
+    grad.addColorStop(0.35, `rgba(200,232,255,${0.10 + rnd() * 0.22})`);
+    grad.addColorStop(1, 'rgba(210,240,255,0)');
+    g.strokeStyle = grad; g.lineWidth = lw; g.lineCap = 'round';
+    g.beginPath(); g.moveTo(x, y); g.lineTo(x + (rnd() - 0.5) * 3, y + len); g.stroke();
+    if (rnd() > 0.72) {
+      g.fillStyle = `rgba(210,240,255,${0.10 + rnd() * 0.18})`;
+      g.beginPath(); g.arc(x, y + len, 1.1 + rnd() * 2.2, 0, 6.283); g.fill();
+    }
+  }
+});
+streakTex.wrapS = streakTex.wrapT = THREE.RepeatWrapping;
+
+/* 便利店招牌 */
+const SIGN_GREEN = '#0f6f4d';
+const SIGN_BLUE = '#14406e';
+const SIGN_ORANGE = '#f08a2c';
+
+function drawStar(g, cx, cy, r, color) {
+  g.save(); g.translate(cx, cy); g.fillStyle = color;
+  g.beginPath();
+  for (let i = 0; i < 10; i++) {
+    const rad = i % 2 === 0 ? r : r * 0.45;
+    const a = -Math.PI / 2 + i * Math.PI / 5;
+    const x = Math.cos(a) * rad, y = Math.sin(a) * rad;
+    i === 0 ? g.moveTo(x, y) : g.lineTo(x, y);
+  }
+  g.closePath(); g.fill(); g.restore();
+}
+
+function makeSignTexture(kind) {
+  const cfg = {
+    wide: { w: 2048, h: 260, mark: true, small: true },
+    mid: { w: 1536, h: 260, mark: false, small: true },
+    mark: { w: 512, h: 260, mark: true, small: false }
+  }[kind];
+  return canvasTexture(cfg.w, cfg.h, (g, w, h) => {
+    g.fillStyle = '#f4f1e8'; g.fillRect(0, 0, w, h);
+    // 顶部与底部色带
+    g.fillStyle = SIGN_GREEN; g.fillRect(0, 0, w, h * 0.085);
+    g.fillStyle = SIGN_ORANGE; g.fillRect(0, h * 0.085, w, h * 0.032);
+    g.fillStyle = SIGN_BLUE; g.fillRect(0, h * 0.93, w, h * 0.07);
+    // 细噪点让白底不呆板
+    for (let i = 0; i < 900; i++) {
+      g.fillStyle = `rgba(120,130,140,${0.02 + rnd() * 0.05})`;
+      g.fillRect(rnd() * w, rnd() * h, 2, 2);
+    }
+    const cy = h * 0.52;
+    if (cfg.mark) {
+      const rx = kind === 'mark' ? w * 0.5 : w * 0.845;
+      const rr = kind === 'mark' ? h * 0.3 : h * 0.3;
+      g.save();
+      g.fillStyle = SIGN_GREEN;
+      g.beginPath(); g.arc(rx, cy, rr, 0, 6.283); g.fill();
+      g.strokeStyle = SIGN_ORANGE; g.lineWidth = h * 0.035;
+      g.beginPath(); g.arc(rx, cy, rr * 0.86, 0, 6.283); g.stroke();
+      g.restore();
+      drawStar(g, rx, cy, rr * 0.62, '#f7f3e6');
+      if (kind !== 'mark') {
+        g.fillStyle = SIGN_GREEN;
+        g.font = `700 ${h * 0.19}px "Arial Black", "Yu Gothic", sans-serif`;
+        g.textAlign = 'center'; g.textBaseline = 'middle';
+        g.fillText('24H', rx, cy + rr * 1.5);
+      }
+    }
+    if (kind !== 'mark') {
+      const tx = cfg.mark ? w * 0.42 : w * 0.5;
+      g.fillStyle = SIGN_GREEN;
+      g.font = `700 ${h * 0.47}px "Yu Gothic UI", "Yu Gothic", "Meiryo", sans-serif`;
+      g.textAlign = 'center'; g.textBaseline = 'middle';
+      g.fillText('ほしマート', tx, cy + h * 0.02);
+      if (cfg.small) {
+        g.fillStyle = SIGN_BLUE;
+        g.font = `600 ${h * 0.14}px "Segoe UI", Arial, sans-serif`;
+        g.letterSpacing = '6px';
+        g.fillText('H O S H I   M A R T', tx, h * 0.855);
+        g.letterSpacing = '0px';
+      }
+    }
+  }, {});
+}
+
+/* 便利店招牌的自发光节点（让雨夜里招牌微微发亮） */
+const signTextures = {
+  south: makeSignTexture('wide'),
+  east: makeSignTexture('mid'),
+  chamfer: makeSignTexture('mark')
+};
+
+/* 店内海报 / 门口告示 */
+function makePosterTexture(variant) {
+  return canvasTexture(512, 720, (g, w, h) => {
+    if (variant === 0) {
+      g.fillStyle = '#f6e7c8'; g.fillRect(0, 0, w, h);
+      g.fillStyle = '#c8452c'; g.fillRect(0, 0, w, h * 0.28);
+      g.fillStyle = '#fff6e6'; g.textAlign = 'center';
+      g.font = `700 ${h * 0.13}px "Yu Gothic", sans-serif`;
+      g.fillText('新発売', w / 2, h * 0.19);
+      g.fillStyle = '#3b2c22';
+      g.font = `700 ${h * 0.09}px "Yu Gothic", sans-serif`;
+      g.fillText('あたたかい', w / 2, h * 0.48);
+      g.fillText('肉まん', w / 2, h * 0.60);
+      g.fillStyle = '#e8a33c';
+      g.beginPath(); g.ellipse(w / 2, h * 0.78, w * 0.22, h * 0.08, 0, 0, 6.283); g.fill();
+      g.fillStyle = 'rgba(255,255,255,0.75)';
+      g.beginPath(); g.ellipse(w / 2, h * 0.765, w * 0.2, h * 0.06, 0, 0, 6.283); g.fill();
+    } else if (variant === 1) {
+      g.fillStyle = '#e9f1f4'; g.fillRect(0, 0, w, h);
+      g.fillStyle = '#1d4f74'; g.fillRect(0, 0, w, h * 0.33);
+      g.fillStyle = '#eff7fa'; g.textAlign = 'center';
+      g.font = `700 ${h * 0.11}px "Yu Gothic", sans-serif`;
+      g.fillText('地域の', w / 2, h * 0.14);
+      g.fillText('安全マップ', w / 2, h * 0.26);
+      g.strokeStyle = '#8aa6b8'; g.lineWidth = 4;
+      g.strokeRect(w * 0.12, h * 0.4, w * 0.76, h * 0.42);
+      g.strokeStyle = '#5f88a0'; g.lineWidth = 3;
+      g.beginPath(); g.moveTo(w * 0.18, h * 0.7); g.lineTo(w * 0.46, h * 0.52); g.lineTo(w * 0.7, h * 0.66); g.lineTo(w * 0.82, h * 0.46); g.stroke();
+      g.fillStyle = '#b4442f';
+      g.beginPath(); g.arc(w * 0.46, h * 0.52, 7, 0, 6.283); g.fill();
+      g.fillStyle = '#33556b'; g.font = `600 ${h * 0.04}px "Yu Gothic", sans-serif`;
+      g.fillText('星見町二丁目', w / 2, h * 0.9);
+    } else {
+      g.fillStyle = '#2c3940'; g.fillRect(0, 0, w, h);
+      g.fillStyle = '#f0c457'; g.textAlign = 'center';
+      g.font = `700 ${h * 0.15}px "Yu Gothic", sans-serif`;
+      g.fillText('アルバイト', w / 2, h * 0.3);
+      g.fillText('募集中', w / 2, h * 0.47);
+      g.fillStyle = '#dfe8ec'; g.font = `600 ${h * 0.055}px "Yu Gothic", sans-serif`;
+      g.fillText('深夜 22:00 - 06:00', w / 2, h * 0.64);
+      g.fillText('時給 1,250 円〜', w / 2, h * 0.72);
+      g.strokeStyle = '#f0c457'; g.lineWidth = 5;
+      g.strokeRect(w * 0.08, h * 0.1, w * 0.84, h * 0.8);
+    }
+    for (let i = 0; i < 260; i++) {
+      g.fillStyle = `rgba(0,0,0,${0.01 + rnd() * 0.03})`;
+      g.fillRect(rnd() * w, rnd() * h, 2, 2);
+    }
+  });
+}
+const posterTex = [makePosterTexture(0), makePosterTexture(1), makePosterTexture(2)];
+
+/* 自动贩卖机正面 */
+const vendingTex = canvasTexture(512, 1024, (g, w, h) => {
+  g.fillStyle = '#e8f2f8'; g.fillRect(0, 0, w, h);
+  // 顶部品牌区
+  g.fillStyle = '#1d63a8'; g.fillRect(0, 0, w, h * 0.16);
+  g.fillStyle = '#ffffff'; g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.font = `700 ${h * 0.075}px "Yu Gothic", sans-serif`;
+  g.fillText('つめた〜い', w / 2, h * 0.075);
+  g.font = `600 ${h * 0.028}px Arial, sans-serif`;
+  g.fillText('DRINKS  /  COLD', w / 2, h * 0.135);
+  // 展示窗
+  const bx = w * 0.06, by = h * 0.18, bw = w * 0.88, bh = h * 0.50;
+  const gl = g.createLinearGradient(0, by, 0, by + bh);
+  gl.addColorStop(0, '#dff0ff'); gl.addColorStop(1, '#a9cee6');
+  g.fillStyle = gl; g.fillRect(bx, by, bw, bh);
+  // 饮料排列
+  const rows = 3, cols = 4;
+  const cw = bw / cols, ch = bh / rows;
+  const palette = ['#e0483f', '#f2a33c', '#3f9b5a', '#2f6fae', '#f4f0e4', '#7b4a2f', '#d9d3c2', '#c93f6a'];
+  for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) {
+    const px = bx + c * cw + cw * 0.14, py = by + r * ch + ch * 0.12;
+    const pw = cw * 0.72, ph = ch * 0.6;
+    g.fillStyle = 'rgba(30,40,50,0.16)'; g.fillRect(px + 3, py + 3, pw, ph);
+    g.fillStyle = palette[(r * cols + c) % palette.length];
+    roundRect(g, px, py, pw, ph, 6); g.fill();
+    g.fillStyle = 'rgba(255,255,255,0.55)'; g.fillRect(px + pw * 0.18, py + ph * 0.22, pw * 0.64, ph * 0.12);
+    g.fillStyle = 'rgba(0,0,0,0.35)'; g.fillRect(px, py + ph * 0.72, pw, ph * 0.05);
+    // 价格标签
+    g.fillStyle = '#ffd75e'; g.fillRect(px, py + ph + 6, pw, ch * 0.16);
+    g.fillStyle = '#15202b'; g.font = `700 ${ch * 0.12}px Arial`;
+    g.textAlign = 'center';
+    g.fillText('¥' + (120 + ((r * 4 + c) % 6) * 10), px + pw / 2, py + ph + ch * 0.1);
+  }
+  // 展示窗反光
+  const shine = g.createLinearGradient(bx, by, bx + bw, by + bh);
+  shine.addColorStop(0, 'rgba(255,255,255,0.42)');
+  shine.addColorStop(0.32, 'rgba(255,255,255,0.06)');
+  shine.addColorStop(0.55, 'rgba(255,255,255,0.24)');
+  shine.addColorStop(1, 'rgba(255,255,255,0.02)');
+  g.fillStyle = shine; g.fillRect(bx, by, bw, bh);
+  // 取货口
+  g.fillStyle = '#22303c'; g.fillRect(w * 0.16, h * 0.74, w * 0.68, h * 0.11);
+  g.fillStyle = '#0e151c'; g.fillRect(w * 0.2, h * 0.755, w * 0.6, h * 0.08);
+  g.fillStyle = 'rgba(160,200,230,0.35)'; g.fillRect(w * 0.2, h * 0.755, w * 0.6, h * 0.012);
+  // 投币区
+  g.fillStyle = '#c9d6de'; g.fillRect(w * 0.08, h * 0.87, w * 0.84, h * 0.09);
+  g.fillStyle = '#33434f'; g.fillRect(w * 0.12, h * 0.895, w * 0.08, h * 0.045);
+  g.fillStyle = '#7c8b96'; g.fillRect(w * 0.24, h * 0.895, w * 0.22, h * 0.045);
+  g.fillStyle = '#ff5a4a'; g.beginPath(); g.arc(w * 0.84, h * 0.915, h * 0.012, 0, 6.283); g.fill();
+});
+
+/* 公告栏木板 */
+const corkTex = canvasTexture(512, 512, (g, w, h) => {
+  g.fillStyle = '#6b5238'; g.fillRect(0, 0, w, h);
+  for (let i = 0; i < 2400; i++) {
+    const v = 70 + Math.floor(rnd() * 45);
+    g.fillStyle = `rgba(${v + 20},${v},${v - 14},${0.25 + rnd() * 0.4})`;
+    g.fillRect(rnd() * w, rnd() * h, 1 + rnd() * 4, 1 + rnd() * 3);
+  }
+  g.strokeStyle = 'rgba(40,28,18,0.22)'; g.lineWidth = 1;
+  for (let i = 0; i < 26; i++) {
+    g.beginPath(); g.moveTo(rnd() * w, rnd() * h); g.lineTo(rnd() * w, rnd() * h); g.stroke();
+  }
+});
+
+/* 路牌：星見町 */
+const streetSignTex = canvasTexture(512, 160, (g, w, h) => {
+  g.fillStyle = '#1c5a3c'; g.fillRect(0, 0, w, h);
+  g.strokeStyle = '#e8efe9'; g.lineWidth = 5; g.strokeRect(8, 8, w - 16, h - 16);
+  g.fillStyle = '#f2f6f2'; g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.font = `700 ${h * 0.42}px "Yu Gothic", sans-serif`;
+  g.fillText('星見町 二丁目', w / 2, h * 0.42);
+  g.font = `600 ${h * 0.16}px Arial`;
+  g.fillText('HOSHIMI-CHO 2', w / 2, h * 0.72);
+});
+
+/* 停止线旁的「止まれ」路面字 */
+const stopTex = canvasTexture(256, 512, (g, w, h) => {
+  g.clearRect(0, 0, w, h);
+  g.fillStyle = 'rgba(222,228,232,0.9)';
+  g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.save(); g.translate(w / 2, h * 0.5); g.rotate(-Math.PI / 2);
+  g.font = `700 ${w * 0.55}px "Yu Gothic", sans-serif`;
+  g.fillText('止まれ', 0, 0);
+  g.restore();
+});
+
+/* 自动门贴纸（营业中 / 防犯） */
+const doorStickerTex = canvasTexture(256, 512, (g, w, h) => {
+  g.clearRect(0, 0, w, h);
+  g.fillStyle = 'rgba(240,246,250,0.92)';
+  roundRect(g, 18, 18, w - 36, h * 0.34, 10); g.fill();
+  g.fillStyle = '#1a6b4c'; g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.font = `700 ${w * 0.17}px "Yu Gothic", sans-serif`;
+  g.fillText('自動ドア', w / 2, h * 0.14);
+  g.font = `600 ${w * 0.09}px "Yu Gothic", sans-serif`;
+  g.fillText('ゆっくり開きます', w / 2, h * 0.24);
+  g.fillStyle = 'rgba(240,246,250,0.9)';
+  roundRect(g, 18, h * 0.62, w - 36, h * 0.2, 10); g.fill();
+  g.fillStyle = '#3a4a56'; g.font = `600 ${w * 0.085}px "Yu Gothic", sans-serif`;
+  g.fillText('防犯カメラ作動中', w / 2, h * 0.72);
+});
+
+/* ---------------------------------------------------------------------
+   5. 底座、道路、人行道
+   ------------------------------------------------------------------ */
+const BASE = 5.6;          // 半宽
+const WALK_H = 0.14;       // 人行道高度
+
+const woodTex = canvasTexture(512, 512, (g, w, h) => {
+  g.fillStyle = '#3a2a1e'; g.fillRect(0, 0, w, h);
+  for (let i = 0; i < 140; i++) {
+    const y = rnd() * h;
+    const grd = g.createLinearGradient(0, y, w, y + rrange(-6, 6));
+    const v = 40 + Math.floor(rnd() * 26);
+    grd.addColorStop(0, `rgba(${v},${v - 8},${v - 16},0)`);
+    grd.addColorStop(0.5, `rgba(${v + 14},${v - 6},${v - 18},${0.25 + rnd() * 0.35})`);
+    grd.addColorStop(1, `rgba(${v},${v - 8},${v - 16},0)`);
+    g.strokeStyle = grd; g.lineWidth = 0.6 + rnd() * 2.4;
+    g.beginPath(); g.moveTo(0, y);
+    for (let x = 0; x <= w; x += 24) g.lineTo(x, y + Math.sin(x * 0.02 + i) * 2.5);
+    g.stroke();
+  }
+  for (let i = 0; i < 900; i++) {
+    g.fillStyle = `rgba(20,12,8,${0.02 + rnd() * 0.06})`;
+    g.fillRect(rnd() * w, rnd() * h, 2, 1);
+  }
+}, { repeat: [1.5, 1.5] });
+const woodMat = std(0xffffff, 0.7, 0.05, { map: woodTex, color: 0xb08a63, envMapIntensity: 0.35, emissive: 0x1a0f07, emissiveIntensity: 1 });
+const plinth = mesh(new RoundedBoxGeometry(BASE * 2 + 0.4, 0.62, BASE * 2 + 0.4, 4, 0.11), woodMat, 0, -0.31, 0);
+plinth.receiveShadow = true;
+plinth.castShadow = false;
+scene.add(plinth);
+
+/* 底座下方的柔和落影，让微缩模型“坐”在虚空里 */
+const contactTex = canvasTexture(256, 256, (g, w, h) => {
+  const rg = g.createRadialGradient(w / 2, h / 2, w * 0.16, w / 2, h / 2, w * 0.5);
+  rg.addColorStop(0, 'rgba(0,0,0,0.95)');
+  rg.addColorStop(0.6, 'rgba(0,0,0,0.5)');
+  rg.addColorStop(1, 'rgba(0,0,0,0)');
+  g.fillStyle = rg; g.fillRect(0, 0, w, h);
+});
+const contactShadow = mesh(new THREE.PlaneGeometry(17, 17), new THREE.MeshBasicMaterial({
+  map: contactTex, transparent: true, opacity: 0.85, depthWrite: false
+}), 0, -0.63, 0, { cast: false, receive: false });
+contactShadow.rotation.x = -Math.PI / 2;
+contactShadow.renderOrder = -2;
+scene.add(contactShadow);
+
+/* 底座侧面的一道细金属饰条，增加收藏级质感 */
+const trimMat = std(0x8c7a5e, 0.32, 0.85, { envMapIntensity: 1.2 });
+const trim = mesh(new RoundedBoxGeometry(BASE * 2 + 0.44, 0.035, BASE * 2 + 0.44, 2, 0.014), trimMat, 0, -0.048, 0);
+trim.castShadow = false;
+scene.add(trim);
+
+/* 地面：沥青 / 人行道 / 小巷混凝土 分别铺 */
+const asphaltMat = std(0xffffff, 0.22, 0.08, { map: asphaltTex, envMapIntensity: 1.4, color: 0x6e747c });
+const road = plane(scene, BASE * 2, BASE * 2, asphaltMat, 0, 0, 0);
+road.receiveShadow = true;
+
+/* 人行道（南、东 + 转角圆角） */
+const walkMat = std(0xffffff, 0.42, 0.02, { map: walkTex, envMapIntensity: 0.95, color: 0x9aa0a8 });
+const curbMat = toon(0x7e838b);
+
+function sidewalkSlab(x0, x1, z0, z1) {
+  const w = x1 - x0, d = z1 - z0;
+  const b = box(scene, w, WALK_H, d, walkMat, (x0 + x1) / 2, WALK_H / 2, (z0 + z1) / 2, { cast: false, receive: true });
+  b.material = walkMat;
+  return b;
+}
+sidewalkSlab(-4.6, 2.2, 1.45, 2.55);
+sidewalkSlab(1.45, 2.55, -5.2, 2.2);
+
+/* 转角：四分之一圆盘 + 圆弧路缘 */
+const cornerR = 0.35;
+const cornerGeo = new THREE.CylinderGeometry(cornerR, cornerR, WALK_H, 24, 1, false, 0, Math.PI / 2);
+const corner = mesh(cornerGeo, walkMat, 2.2, WALK_H / 2, 2.2);
+corner.castShadow = false; corner.receiveShadow = true;
+scene.add(corner);
+const cornerCurb = mesh(new THREE.CylinderGeometry(cornerR + 0.02, cornerR + 0.02, WALK_H * 0.92, 24, 1, true, 0, Math.PI / 2), curbMat, 2.2, WALK_H / 2, 2.2);
+scene.add(cornerCurb);
+
+/* 路缘石（贴着人行道外侧的浅色边条） */
+const curbSouth = box(scene, 6.8, WALK_H + 0.008, 0.1, curbMat, -1.2, (WALK_H + 0.008) / 2, 2.55, { cast: false });
+const curbEast = box(scene, 0.1, WALK_H + 0.008, 7.75, curbMat, 2.55, (WALK_H + 0.008) / 2, -1.35, { cast: false });
+
+/* 小巷地面（混凝土，与人行道齐平） */
+const alleyFloor = box(scene, 1.0, WALK_H, 5.9, std(0xffffff, 0.42, 0.03, { map: concreteTex, color: 0x9fa3a8, envMapIntensity: 0.9 }),
+  -5.1, WALK_H / 2, -0.35, { cast: false });
+alleyFloor.receiveShadow = true;
+
+/* 路面标线 */
+const paintMat = std(0x9ba1a7, 0.66, 0.0, { map: paintTex, envMapIntensity: 0.7 });
+paintMat.polygonOffset = true; paintMat.polygonOffsetFactor = -1; paintMat.polygonOffsetUnits = -1;
+
+function marking(w, d, x, z, rot = 0, mat = paintMat) {
+  const m = mesh(new THREE.PlaneGeometry(w, d), mat, x, 0.004, z, { cast: false, receive: true });
+  m.rotation.x = -Math.PI / 2;
+  m.rotation.z = rot;
+  scene.add(m);
+  return m;
+}
+
+/* 主干道中心虚线 */
+for (let x = -5.2; x < 2.2; x += 2.4) {
+  if (x > 1.2) continue;
+  marking(1.1, 0.1, x, 4.15);
+}
+/* 支路中心虚线 */
+for (let z = -4.8; z < 1.4; z += 2.4) marking(0.1, 1.1, 4.15, z);
+/* 人行道内缘白线 */
+marking(6.7, 0.07, -1.2, 2.63);
+marking(0.07, 7.5, 2.63, -1.35);
+/* 停车位：三个车位，白色分隔线 */
+for (let i = 0; i < 4; i++) {
+  marking(0.07, 1.9, -4.5 + i * 1.0, 3.5);
+}
+marking(3.0, 0.06, -3.0, 4.45);
+
+/* 斑马线：横穿主路（条纹沿 z，铺满车道，反光漆） */
+for (let i = 0; i < 5; i++) {
+  marking(0.26, 2.95, 3.0 + i * 0.41, 4.07);
+}
+/* 斑马线：横穿支路（条纹沿 x，靠近街角） */
+for (let i = 0; i < 5; i++) {
+  marking(2.95, 0.26, 4.07, 0.98 + i * 0.41);
+}
+
+/* 路面「止まれ」 */
+const stopMark = mesh(new THREE.PlaneGeometry(1.45, 0.72), new THREE.MeshBasicMaterial({ map: stopTex, transparent: true, depthWrite: false, opacity: 0.9 }), 4.05, 0.006, 0.42, { cast: false });
+stopMark.rotation.x = -Math.PI / 2;
+scene.add(stopMark);
+
+/* 排水沟：路缘旁的格栅 */
+const grateMat = std(0x333a41, 0.42, 0.8, { envMapIntensity: 1.0 });
+function grate(x, z, len, horizontal) {
+  const g = new THREE.Group();
+  const w = horizontal ? len : 0.24, d = horizontal ? 0.24 : len;
+  box(g, w, 0.03, d, grateMat, 0, 0.012, 0, { cast: false });
+  const slotMat = new THREE.MeshBasicMaterial({ color: 0x05080b });
+  const count = Math.floor(len / 0.075);
+  for (let i = 0; i < count; i++) {
+    const t = (i + 0.5) / count - 0.5;
+    const s = mesh(new THREE.BoxGeometry(horizontal ? 0.03 : 0.19, 0.012, horizontal ? 0.19 : 0.03), slotMat, horizontal ? t * len : 0, 0.026, horizontal ? 0 : t * len, { cast: false, receive: false });
+    g.add(s);
+  }
+  g.position.set(x, WALK_H, z);
+  scene.add(g);
+  return g;
+}
+grate(-2.6, 2.42, 1.5, true);
+grate(1.2, 2.42, 0.9, true);
+grate(2.42, 0.2, 1.6, false);
+grate(2.42, -1.9, 1.2, false);
+
+/* 井盖（旧式铸铁，微微锈红） */
+function manhole(x, z, r = 0.34) {
+  const g = new THREE.Group();
+  const base = mesh(new THREE.CylinderGeometry(r, r, 0.02, 24), std(0x3b3f44, 0.5, 0.7), 0, 0.011, 0, { cast: false });
+  g.add(base);
+  const ring = mesh(new THREE.TorusGeometry(r * 0.86, 0.018, 6, 24), std(0x54463c, 0.45, 0.6), 0, 0.021, 0, { cast: false });
+  ring.rotation.x = -Math.PI / 2;
+  g.add(ring);
+  const patMat = new THREE.MeshBasicMaterial({ color: 0x2b2f33 });
+  for (let i = 0; i < 8; i++) {
+    const a = i / 8 * Math.PI * 2;
+    const s = mesh(new THREE.BoxGeometry(0.05, 0.006, r * 0.6), patMat, Math.cos(a) * r * 0.42, 0.023, Math.sin(a) * r * 0.42, { cast: false, receive: false });
+    s.rotation.y = -a;
+    g.add(s);
+  }
+  g.position.set(x, 0, z);
+  scene.add(g);
+}
+manhole(1.9, 5.0, 0.36);
+manhole(-3.4, 4.9, 0.3);
+manhole(4.9, 0.6, 0.32);
+
+/* ---------------------------------------------------------------------
+   5.1 湿地面：反光水洼
+   ------------------------------------------------------------------ */
+const puddleMatColor = 0x66788c;
+const PUDDLES = [];
+function puddle(cx, cz, rx, rz, rot = 0) {
+  const shape = new THREE.Shape();
+  const N = 26;
+  for (let i = 0; i <= N; i++) {
+    const a = i / N * Math.PI * 2;
+    const wob = 1 + 0.13 * Math.sin(a * 3.0 + 1.4) + 0.07 * Math.sin(a * 5.0 + 0.6) + 0.04 * Math.sin(a * 7.0);
+    const x = Math.cos(a) * rx * wob, y = Math.sin(a) * rz * wob;
+    i === 0 ? shape.moveTo(x, y) : shape.lineTo(x, y);
+  }
+  const geo = new THREE.ShapeGeometry(shape, 20);
+  const ref = new Reflector(geo, { textureWidth: 512, textureHeight: 512, color: puddleMatColor, clipBias: 0.004 });
+  ref.rotation.x = -Math.PI / 2;
+  ref.rotation.z = rot;
+  ref.position.set(cx, 0.009, cz);
+  scene.add(ref);
+  PUDDLES.push(ref);
+  return ref;
+}
+puddle(0.5, 3.35, 1.75, 0.8, 0.1);
+puddle(3.45, 2.95, 0.85, 0.55, -0.3);
+puddle(-5.05, 0.7, 0.4, 0.9, 0.05);
+
+/* 湿路面上被灯光拉长的柔光（叠加层） */
+function lightSmear(w, d, x, z, color = 0xffb066, alpha = 0.5) {
+  const tex = canvasTexture(128, 128, (g, w, h) => {
+    const rg = g.createRadialGradient(w / 2, h / 2, 0, w / 2, h / 2, w / 2);
+    rg.addColorStop(0, 'rgba(255,255,255,1)');
+    rg.addColorStop(0.35, 'rgba(255,255,255,0.55)');
+    rg.addColorStop(1, 'rgba(255,255,255,0)');
+    g.fillStyle = rg; g.fillRect(0, 0, w, h);
+  });
+  const m = mesh(new THREE.PlaneGeometry(w, d), new THREE.MeshBasicMaterial({
+    map: tex, color, transparent: true, opacity: alpha,
+    blending: THREE.AdditiveBlending, depthWrite: false
+  }), x, 0.012, z, { cast: false, receive: false });
+  m.rotation.x = -Math.PI / 2;
+  scene.add(m);
+  return m;
+}
+lightSmear(4.2, 1.5, -0.2, 2.35, 0xffb266, 0.3);    // 店前暖光倒映
+lightSmear(2.4, 1.1, 0.9, 2.9, 0xffd7a0, 0.2);
+lightSmear(1.5, 1.0, 2.65, 3.3, 0xffb877, 0.34);    // 路灯
+lightSmear(1.2, 0.9, -3.95, 2.5, 0xbfe4ff, 0.2);    // 贩卖机
+lightSmear(1.4, 1.6, 3.5, 4.2, 0xff9a55, 0.15);
+
+/* ---------------------------------------------------------------------
+   6. 便利店
+   ------------------------------------------------------------------ */
+const ST = { x0: -4.6, x1: 1.45, z0: -3.2, z1: 1.45, h: 3.5, c: 0.9 };
+const storefront = new THREE.Group();
+scene.add(storefront);
+
+const wallMat = toon(0xd7d5ca);
+const wallMatIn = toon(0xf2eee4);
+const darkMatt = std(0x262c33, 0.42, 0.55);
+const frameMat = std(0x8d97a0, 0.32, 0.75, { envMapIntensity: 1.2 });
+const glassMat = new THREE.MeshStandardMaterial({
+  color: 0xbcd8ec, roughness: 0.06, metalness: 0.15, transparent: true, opacity: 0.14,
+  envMap: ENV, envMapIntensity: 1.3, side: THREE.DoubleSide, depthWrite: false
+});
+
+/* 墙体：以「开口 + 墙垛 + 过梁」的方式拼出店面 */
+function wallPiece(w, h, d, x, y, z, mat = wallMat, ry = 0) {
+  const m = box(storefront, w, h, d, mat, x, y, z, { outline: 1.6, ry });
+  return m;
+}
+
+/* —— 南立面（主入口，z = 1.45）—— */
+const SZ = 1.36;              // 墙体中心
+// 左端墙垛
+wallPiece(1.05, 2.3, 0.18, -4.075, 1.15, SZ);
+// 窗下矮墙
+wallPiece(2.25, 0.45, 0.2, -2.425, 0.225, SZ);
+// 门左侧墙垛
+wallPiece(0.15, 2.3, 0.18, -1.225, 1.15, SZ);
+// 门右侧墙垛
+wallPiece(0.2, 2.3, 0.18, 0.45, 1.15, SZ);
+// 过梁
+wallPiece(5.15, 1.2, 0.18, -2.025, 2.9, SZ);
+
+/* —— 东立面（x = 1.45）—— */
+const EX = 1.36;
+wallPiece(0.18, 2.3, 0.3, EX, 1.15, -3.05);
+wallPiece(0.2, 0.45, 2.5, EX, 0.225, -1.65);
+wallPiece(0.18, 2.3, 0.95, EX, 1.15, 0.075);
+wallPiece(0.18, 1.2, 3.75, EX, 2.9, -1.325);
+
+/* —— 北墙 / 西墙（不透明）—— */
+box(storefront, 6.05, 3.5, 0.18, wallMat, -1.575, 1.75, -3.11, { outline: 1.6 });
+box(storefront, 0.18, 3.5, 4.65, wallMat, -4.51, 1.75, -0.875, { outline: 1.6 });
+
+/* —— 45° 切角立面（转角玻璃）—— */
+const chamferGroup = new THREE.Group();
+chamferGroup.position.set(1.0, 0, 1.0);
+chamferGroup.rotation.y = Math.PI / 4;
+storefront.add(chamferGroup);
+// 切角矮墙 + 过梁
+box(chamferGroup, 1.278, 0.45, 0.2, wallMat, 0, 0.225, 0, { outline: 1.6 });
+box(chamferGroup, 1.278, 1.2, 0.18, wallMat, 0, 2.9, 0, { outline: 1.6 });
+
+/* —— 玻璃与窗框 —— */
+function glazing(parent, w, h, x, y, z, ry = 0) {
+  const g = new THREE.Group();
+  g.position.set(x, y, z); g.rotation.y = ry;
+  parent.add(g);
+  // 玻璃
+  const glass = mesh(new THREE.PlaneGeometry(w, h), glassMat, 0, 0, 0, { cast: false, receive: false });
+  g.add(glass);
+  // 竖向窗框
+  const n = Math.max(2, Math.round(w / 0.85));
+  for (let i = 0; i <= n; i++) {
+    const px = -w / 2 + (w / n) * i;
+    box(g, 0.05, h + 0.04, 0.07, frameMat, px, 0, 0.015, { outline: 1.1 });
+  }
+  // 上下横框
+  box(g, w + 0.04, 0.07, 0.075, frameMat, 0, h / 2 + 0.01, 0.015, { outline: 1.1 });
+  box(g, w + 0.04, 0.09, 0.085, frameMat, 0, -h / 2 - 0.02, 0.015, { outline: 1.1 });
+  // 中横档
+  box(g, w + 0.02, 0.035, 0.06, frameMat, 0, h * 0.12, 0.012, { outline: 0.9 });
+  return g;
+}
+
+glazing(storefront, 2.25, 1.85, -2.425, 1.375, 1.44);
+glazing(storefront, 2.5, 1.85, 1.44, 1.375, -1.65, Math.PI / 2);
+glazing(chamferGroup, 1.26, 1.85, 0, 1.375, 0.02);
+
+/* 玻璃上的雨水流痕：两层缓慢下滑 */
+const streakMatA = new THREE.MeshBasicMaterial({
+  map: streakTex, transparent: true, opacity: 0.15, depthWrite: false,
+  blending: THREE.AdditiveBlending, color: 0xa8d4ff
+});
+const streakMatB = streakMatA.clone();
+streakMatB.opacity = 0.09;
+streakTex.repeat.set(1, 1);
+
+function glassStreaks(parent, w, h, x, y, z, ry = 0) {
+  const g = new THREE.Group();
+  g.position.set(x, y, z); g.rotation.y = ry;
+  parent.add(g);
+  const a = mesh(new THREE.PlaneGeometry(w * 0.98, h * 0.98), streakMatA.clone(), 0, 0, 0.006, { cast: false, receive: false });
+  const b = mesh(new THREE.PlaneGeometry(w * 0.98, h * 0.98), streakMatB.clone(), 0, 0, 0.008, { cast: false, receive: false });
+  a.material.map = streakTex.clone();
+  a.material.map.wrapS = a.material.map.wrapT = THREE.RepeatWrapping;
+  a.material.map.repeat.set(w / 2.6, h / 2.6);
+  b.material.map = streakTex.clone();
+  b.material.map.wrapS = b.material.map.wrapT = THREE.RepeatWrapping;
+  b.material.map.repeat.set(w / 1.7, h / 1.7);
+  g.add(a, b);
+  return { a, b };
+}
+const streaks = [
+  glassStreaks(storefront, 2.25, 1.85, -2.425, 1.375, 1.45),
+  glassStreaks(storefront, 2.5, 1.85, 1.455, 1.375, -1.65, Math.PI / 2),
+  glassStreaks(chamferGroup, 1.26, 1.85, 0, 1.375, 0.03)
+];
+
+/* 店内海报贴在玻璃内侧 */
+const posterPlanes = [
+  mesh(new THREE.PlaneGeometry(0.5, 0.7), new THREE.MeshBasicMaterial({ map: posterTex[0] }), -3.15, 1.6, 1.40, { cast: false, receive: false }),
+  mesh(new THREE.PlaneGeometry(0.46, 0.64), new THREE.MeshBasicMaterial({ map: posterTex[2] }), -2.05, 1.55, 1.40, { cast: false, receive: false })
+];
+posterPlanes.forEach(p => { p.rotation.y = Math.PI; storefront.add(p); });
+
+/* —— 招牌 —— */
+function signBoard(len, tex, x, y, z, ry = 0, tall = 0.65) {
+  const mat = new THREE.MeshStandardMaterial({
+    map: tex, emissiveMap: tex, emissive: 0xffffff, emissiveIntensity: 0.26,
+    roughness: 0.55, metalness: 0.0, envMap: ENV, envMapIntensity: 0.5
+  });
+  const g = new THREE.Group();
+  g.position.set(x, y, z); g.rotation.y = ry;
+  storefront.add(g);
+  // 背板
+  box(g, len + 0.06, tall + 0.06, 0.1, darkMatt, 0, 0, -0.045, { outline: 1.4 });
+  // 发光面
+  const face = mesh(new THREE.PlaneGeometry(len, tall), mat, 0, 0, 0.011, { cast: false, receive: false });
+  g.add(face);
+  const sideGlow = mesh(new THREE.PlaneGeometry(len, tall), mat, 0, 0, -0.101, { cast: false, receive: false });
+  sideGlow.rotation.y = Math.PI;
+  g.add(sideGlow);
+  return { group: g, mat };
+}
+const signSouth = signBoard(5.15, signTextures.south, -2.025, 3.0, 1.44, 0, 0.68);
+const signEast = signBoard(3.75, signTextures.east, 1.44, 3.0, -1.325, -Math.PI / 2, 0.68);
+// 切角招牌（小）
+const signCham = signBoard(1.27, signTextures.chamfer, 1.0 + 0.105, 3.0, 1.0 + 0.105, Math.PI / 4, 0.68);
+
+/* 招牌下方的绿色装饰带 */
+const bandMat = std(0x12563d, 0.5, 0.2, { envMapIntensity: 0.7 });
+box(storefront, 5.17, 0.1, 0.06, bandMat, -2.025, 2.36, 1.47, { outline: 1.1 });
+box(storefront, 0.06, 0.1, 3.77, bandMat, 1.47, 2.36, -1.325, { outline: 1.1 });
+
+/* —— 屋顶与女儿墙、设备 —— */
+const roofMat = toon(0xffffff, { map: concreteTex, color: 0x8d9096 });
+box(storefront, 6.05, 0.14, 4.65, roofMat, -1.575, 3.55, -0.875, { cast: true, outline: 1.6 });
+// 女儿墙
+box(storefront, 6.1, 0.22, 0.1, wallMat, -1.575, 3.72, -3.16, { outline: 1.2 });
+box(storefront, 6.1, 0.22, 0.1, wallMat, -1.575, 3.72, 1.42, { outline: 1.2 });
+box(storefront, 0.1, 0.22, 4.65, wallMat, -4.56, 3.72, -0.875, { outline: 1.2 });
+box(storefront, 0.1, 0.22, 4.65, wallMat, 1.41, 3.72, -0.875, { outline: 1.2 });
+
+/* ---------------------------------------------------------------------
+   6.1 店内
+   ------------------------------------------------------------------ */
+const interior = new THREE.Group();
+storefront.add(interior);
+const floorMatIn = std(0xdfd9cb, 0.55, 0.05, { envMapIntensity: 0.6 });
+plane(interior, 5.9, 4.4, floorMatIn, -1.55, 0.17, -0.9);
+const ceilMatIn = new THREE.MeshStandardMaterial({ color: 0xf3e6d2, emissive: 0xffe0b4, emissiveIntensity: 0.45, roughness: 0.9 });
+plane(interior, 5.9, 4.4, ceilMatIn, -1.55, 3.32, -0.9);
+
+/* 顶灯灯带 */
+const stripMat = new THREE.MeshBasicMaterial({ color: 0xffe6b8 });
+for (let i = 0; i < 3; i++) {
+  box(interior, 3.6, 0.05, 0.12, stripMat, -1.6, 3.3, -2.1 + i * 1.2, { cast: false, receive: false });
+}
+
+/* 冷柜：北墙一排 */
+const fridgeGroup = new THREE.Group();
+interior.add(fridgeGroup);
+box(fridgeGroup, 3.2, 2.4, 0.72, std(0xe4e9ee, 0.4, 0.1), -1.3, 0.17 + 1.2, -2.62, { outline: 1.3 });
+const fridgeGlow = new THREE.MeshBasicMaterial({ color: 0xe8f6ff });
+for (let i = 0; i < 4; i++) {
+  const fx = -2.55 + i * 0.72;
+  box(fridgeGroup, 0.6, 1.75, 0.03, new THREE.MeshBasicMaterial({ color: 0xbfe6ff, transparent: true, opacity: 0.5 }), fx, 1.82, -2.25, { cast: false, receive: false });
+  box(fridgeGroup, 0.66, 0.05, 0.06, frameMat, fx, 2.72, -2.24, { cast: false });
+  for (let r = 0; r < 3; r++) {
+    box(fridgeGroup, 0.58, 0.03, 0.3, std(0xd8dde2, 0.6, 0.1), fx, 1.2 + r * 0.45, -2.3, { cast: false });
+    for (let k = 0; k < 5; k++) {
+      const col = pick([0xe0483f, 0xf2a33c, 0x3f9b5a, 0x2f6fae, 0xf4f0e4, 0x7b4a2f]);
+      box(fridgeGroup, 0.09, 0.16, 0.09, std(col, 0.6, 0.05), fx - 0.23 + k * 0.115, 1.29 + r * 0.45, -2.3, { cast: false, receive: false });
+    }
+  }
+}
+
+/* 货架：两排中岛 */
+const shelfMat = std(0xc9cfd6, 0.5, 0.25);
+const productColors = [0xd94f45, 0xf0a03c, 0x4d9c63, 0x3d7bb8, 0xf2ede0, 0x8a5a3a, 0xe3d7bd, 0xc94f76, 0x6f8f9e, 0xe8b23c];
+const productGeo = new THREE.BoxGeometry(1, 1, 1);
+const prodCount = 210;
+const prodMesh = new THREE.InstancedMesh(productGeo, toon(0xffffff), prodCount);
+prodMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+prodMesh.castShadow = false; prodMesh.receiveShadow = false;
+const dummy = new THREE.Object3D();
+let pi = 0;
+const prodPalette = [];
+function addProducts(x0, x1, z, levels, faceZ) {
+  for (const y of levels) {
+    for (let x = x0; x <= x1; x += 0.115) {
+      if (pi >= prodCount) return;
+      const h = 0.1 + rnd() * 0.09, w = 0.07 + rnd() * 0.035;
+      dummy.position.set(x + rrange(-0.01, 0.01), y + h / 2, z + rrange(-0.03, 0.03));
+      dummy.scale.set(w, h, 0.07 + rnd() * 0.03);
+      dummy.rotation.set(0, rrange(-0.1, 0.1), 0);
+      dummy.updateMatrix();
+      prodMesh.setMatrixAt(pi, dummy.matrix);
+      prodMesh.setColorAt(pi, new THREE.Color(pick(productColors)));
+      pi++;
+    }
+  }
+}
+function gondola(x0, x1, z, ry = 0) {
+  const g = new THREE.Group();
+  g.position.set((x0 + x1) / 2, 0, z);
+  g.rotation.y = ry;
+  interior.add(g);
+  const len = Math.abs(x1 - x0);
+  box(g, len, 0.08, 0.62, shelfMat, 0, 0.22, 0, { outline: 1.2 });
+  const levels = [0.28, 0.72, 1.16, 1.6];
+  for (const y of levels) {
+    box(g, len - 0.04, 0.035, 0.6, shelfMat, 0, y, 0, { cast: false });
+    box(g, len - 0.04, 0.05, 0.02, std(0xb2bac2, 0.5, 0.3), 0, y - 0.04, 0.3, { cast: false });
+  }
+  // 端头挡板
+  box(g, 0.05, 1.7, 0.62, shelfMat, -len / 2, 1.05, 0, { outline: 1.1 });
+  box(g, 0.05, 1.7, 0.62, shelfMat, len / 2, 1.05, 0, { outline: 1.1 });
+  return g;
+}
+const gondA = gondola(-3.85, -0.95, -1.55);
+const gondB = gondola(-3.85, -0.55, -0.55);
+// 货架端头：海报 + 绿色价签带，避免正对入口只是一块灰挡板
+const endPoster = mesh(new THREE.PlaneGeometry(0.5, 0.68), new THREE.MeshBasicMaterial({ map: posterTex[0] }), -0.521, 1.2, -0.55, { cast: false, receive: false });
+endPoster.rotation.y = Math.PI / 2;
+interior.add(endPoster);
+box(interior, 0.07, 0.16, 0.64, std(0x2f7d57, 0.55, 0.1), -0.55, 1.8, -0.55, { outline: 1.0 });
+addProducts(-3.8, -1.05, -1.55, [0.33, 0.77, 1.21, 1.65]);
+addProducts(-3.8, -0.65, -0.55, [0.33, 0.77, 1.21, 1.65]);
+prodMesh.instanceMatrix.needsUpdate = true;
+prodMesh.count = pi;   // 只渲染已铺货的实例，避免原点出现未初始化的黑箱
+interior.add(prodMesh);
+
+/* 收银台 */
+const counterGroup = new THREE.Group();
+counterGroup.position.set(-4.0, 0.17, 0.35);
+interior.add(counterGroup);
+rbox(counterGroup, 0.95, 1.0, 1.9, 0.04, std(0xe9e3d6, 0.55, 0.08), 0, 0.5, 0, { outline: 1.3 });
+box(counterGroup, 1.02, 0.06, 1.95, std(0x3a3f46, 0.4, 0.3), 0, 1.03, 0, { cast: false });
+// 收银机
+box(counterGroup, 0.42, 0.26, 0.34, std(0x2b3138, 0.45, 0.35), 0.12, 1.19, 0.45, { outline: 1.1 });
+box(counterGroup, 0.34, 0.2, 0.02, new THREE.MeshBasicMaterial({ color: 0x9fe6d0 }), 0.12, 1.2, 0.63, { cast: false, receive: false });
+// 关东煮锅 / 热食柜
+box(counterGroup, 0.5, 0.22, 0.6, std(0xb9c0c7, 0.35, 0.5), -0.1, 1.15, -0.5, { outline: 1.1 });
+box(counterGroup, 0.44, 0.03, 0.54, new THREE.MeshBasicMaterial({ color: 0xffd9a0 }), -0.1, 1.27, -0.5, { cast: false, receive: false });
+
+/* 店内的「24h」小灯箱，从玻璃外能看见，是很好的暖色点 */
+const innerSignTex = canvasTexture(512, 256, (g, w, h) => {
+  g.fillStyle = '#0f6f4d'; g.fillRect(0, 0, w, h);
+  g.fillStyle = '#f6f2e6'; g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.font = `700 ${h * 0.5}px "Arial Black", sans-serif`;
+  g.fillText('24', w * 0.34, h * 0.52);
+  g.font = `700 ${h * 0.28}px "Yu Gothic", sans-serif`;
+  g.fillText('時間営業', w * 0.72, h * 0.52);
+  g.fillStyle = '#f08a2c'; g.fillRect(0, h * 0.86, w, h * 0.14);
+});
+const innerSign = mesh(new THREE.PlaneGeometry(1.05, 0.52), new THREE.MeshBasicMaterial({ map: innerSignTex }), -2.2, 2.62, -1.0, { cast: false, receive: false });
+innerSign.rotation.y = Math.PI;
+interior.add(innerSign);
+
+/* 挂在天花板下的价签牌（便利店常见） */
+const hangTag = mesh(new THREE.PlaneGeometry(0.55, 0.22), new THREE.MeshBasicMaterial({ map: canvasTexture(256, 96, (g, w, h) => {
+  g.fillStyle = '#f7f3e8'; g.fillRect(0, 0, w, h);
+  g.fillStyle = '#2c5f8a'; g.font = `700 ${h * 0.5}px "Yu Gothic", sans-serif`;
+  g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText('おにぎり', w / 2, h * 0.52);
+}) }), -1.9, 2.75, -0.55, { cast: false, receive: false });
+hangTag.rotation.y = 0.1;
+interior.add(hangTag);
+
+/* ---------------------------------------------------------------------
+   6.2 雨棚、自动门、地垫
+   ------------------------------------------------------------------ */
+/* 转角玻璃上的海报：便利店常见的窗贴，也让切角不再是一块空墙 */
+const chamferPosterA = mesh(new THREE.PlaneGeometry(0.64, 0.86), new THREE.MeshBasicMaterial({ map: posterTex[0] }), 0.98, 1.18, 0.98, { cast: false, receive: false });
+chamferPosterA.rotation.y = Math.PI / 4;
+storefront.add(chamferPosterA);
+const chamferPosterB = mesh(new THREE.PlaneGeometry(0.3, 0.4), new THREE.MeshBasicMaterial({ map: posterTex[2] }), 1.12, 1.6, 0.84, { cast: false, receive: false });
+chamferPosterB.rotation.y = Math.PI / 4;
+storefront.add(chamferPosterB);
+
+const canopyGroup = new THREE.Group();
+storefront.add(canopyGroup);
+const canopyMat = std(0xece7db, 0.42, 0.05, { envMapIntensity: 0.9 });
+// 雨棚主体（略带上翻）
+const canopy = rbox(canopyGroup, 2.7, 0.09, 1.15, 0.03, canopyMat, -0.35, 2.58, 2.02, { outline: 1.6 });
+canopy.rotation.x = -0.045;
+// 前面绿色饰边
+box(canopyGroup, 2.72, 0.1, 0.06, bandMat, -0.35, 2.53, 2.58, { outline: 1.1 });
+// 墙面固定支架（藏在雨棚内侧，不遮挡招牌）
+for (const sx of [-1.5, 0.8]) {
+  const br = box(canopyGroup, 0.04, 0.26, 0.18, frameMat, sx, 2.47, 1.47, { outline: 1.0 });
+  br.rotation.x = -0.62;
+}
+// 雨棚底面的暖光灯带
+box(canopyGroup, 2.2, 0.03, 0.1, new THREE.MeshBasicMaterial({ color: 0xffe1b0 }), -0.35, 2.525, 2.12, { cast: false, receive: false });
+
+/* 自动门：两扇滑动玻璃 */
+const doorGroup = new THREE.Group();
+storefront.add(doorGroup);
+const doorFrameMat = frameMat;
+const doorPanels = [];
+const DOOR_Y = 1.375, DOOR_Z = 1.43;
+for (let i = 0; i < 2; i++) {
+  const p = new THREE.Group();
+  p.position.set(i === 0 ? -0.775 : 0.025, DOOR_Y, DOOR_Z);
+  doorGroup.add(p);
+  const glass = mesh(new THREE.PlaneGeometry(0.72, 1.83), glassMat.clone(), 0, 0, 0, { cast: false, receive: false });
+  p.add(glass);
+  box(p, 0.035, 1.9, 0.06, doorFrameMat, -0.375, 0, 0, { outline: 1.0 });
+  box(p, 0.035, 1.9, 0.06, doorFrameMat, 0.375, 0, 0, { outline: 1.0 });
+  box(p, 0.75, 0.04, 0.06, doorFrameMat, 0, 0.93, 0, { outline: 1.0 });
+  box(p, 0.75, 0.04, 0.06, doorFrameMat, 0, -0.93, 0, { outline: 1.0 });
+  // 门贴
+  if (i === 1) {
+    const st = mesh(new THREE.PlaneGeometry(0.34, 0.62), new THREE.MeshBasicMaterial({ map: doorStickerTex, transparent: true }), 0, 0.2, 0.012, { cast: false, receive: false });
+    p.add(st);
+  }
+  doorPanels.push(p);
+}
+// 门框与感应器
+box(doorGroup, 0.06, 2.3, 0.1, doorFrameMat, -1.17, 1.15, DOOR_Z - 0.02, { outline: 1.2 });
+box(doorGroup, 0.06, 2.3, 0.1, doorFrameMat, 0.37, 1.15, DOOR_Z - 0.02, { outline: 1.2 });
+box(doorGroup, 1.58, 0.06, 0.12, doorFrameMat, -0.4, 2.32, DOOR_Z - 0.02, { outline: 1.2 });
+const sensor = box(doorGroup, 0.16, 0.08, 0.1, std(0x2a3138, 0.4, 0.4), -0.4, 2.28, 1.52, { outline: 1.0 });
+const sensorLed = mesh(new THREE.SphereGeometry(0.012, 8, 8), new THREE.MeshBasicMaterial({ color: 0xff4a3d }), -0.35, 2.28, 1.575, { cast: false, receive: false });
+doorGroup.add(sensorLed);
+
+/* 门口地垫 */
+const matTex = canvasTexture(256, 160, (g, w, h) => {
+  g.fillStyle = '#2c4a3c'; g.fillRect(0, 0, w, h);
+  g.strokeStyle = '#c8b98a'; g.lineWidth = 5; g.strokeRect(10, 10, w - 20, h - 20);
+  for (let i = 0; i < 300; i++) {
+    g.fillStyle = `rgba(255,255,255,${0.015 + rnd() * 0.05})`;
+    g.fillRect(rnd() * w, rnd() * h, 2, 2);
+  }
+  g.fillStyle = '#d8cba6'; g.font = '700 34px "Yu Gothic", sans-serif'; g.textAlign = 'center';
+  g.fillText('ほしマート', w / 2, h * 0.58);
+});
+const doormat = rbox(storefront, 1.5, 0.03, 0.72, 0.02, std(0xffffff, 0.9, 0.0, { map: matTex }), -0.4, 0.155, 1.95, { outline: 1.2 });
+
+/* ---------------------------------------------------------------------
+   6.3 分类垃圾箱（店门左侧）
+   ------------------------------------------------------------------ */
+const binGroup = new THREE.Group();
+binGroup.position.set(-3.95, WALK_H, 2.28);
+storefront.add(binGroup);
+const binBodyMat = std(0x5a646d, 0.55, 0.15);
+box(binGroup, 1.16, 0.82, 0.46, binBodyMat, 0, 0.41, 0, { outline: 1.4 });
+box(binGroup, 1.2, 0.05, 0.5, std(0x454e56, 0.5, 0.2), 0, 0.845, 0, { outline: 1.2 });
+const lidColors = [0x2f7a52, 0x2f5f8a, 0x8a6a2f];
+const labelTex = canvasTexture(256, 128, (g, w, h) => {
+  g.fillStyle = '#f2f4f6'; g.fillRect(0, 0, w, h);
+  g.fillStyle = '#2b3238'; g.font = '700 44px "Yu Gothic", sans-serif';
+  g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.fillText('かん・びん', w / 2, h * 0.5);
+});
+for (let i = 0; i < 3; i++) {
+  const bx = -0.38 + i * 0.38;
+  box(binGroup, 0.33, 0.14, 0.34, std(lidColors[i], 0.55, 0.1), bx, 0.9, 0, { outline: 1.1 });
+  const hole = mesh(new THREE.CylinderGeometry(0.1, 0.1, 0.06, 16), new THREE.MeshBasicMaterial({ color: 0x0b0f13 }), bx, 0.92, 0, { cast: false, receive: false });
+  binGroup.add(hole);
+  const lab = mesh(new THREE.PlaneGeometry(0.3, 0.15), new THREE.MeshBasicMaterial({ map: labelTex }), bx, 0.62, 0.235, { cast: false, receive: false });
+  binGroup.add(lab);
+}
+// 靠在旁边的折叠伞 / 清扫工具
+const broom = mesh(new THREE.CylinderGeometry(0.014, 0.014, 1.0, 6), std(0x8a6b45, 0.7, 0), -0.72, 0.5, 0.12);
+broom.rotation.z = 0.16;
+binGroup.add(broom);
+
+/* ---------------------------------------------------------------------
+   7. 街角道具
+   ------------------------------------------------------------------ */
+/* —— 自动贩卖机（东立面，冷白光源）—— */
+const vendGroup = new THREE.Group();
+vendGroup.position.set(1.9, WALK_H, -0.15);
+scene.add(vendGroup);
+const vendBody = std(0xd7dee4, 0.38, 0.25, { envMapIntensity: 1.1 });
+box(vendGroup, 0.72, 1.83, 1.0, vendBody, 0, 0.915, 0, { outline: 1.6 });
+// 正面（朝 +x）
+const vendFaceMat = new THREE.MeshStandardMaterial({
+  map: vendingTex, emissiveMap: vendingTex, emissive: 0xffffff, emissiveIntensity: 0.32,
+  roughness: 0.35, metalness: 0.05, envMap: ENV, envMapIntensity: 0.7
+});
+const vendFace = mesh(new THREE.PlaneGeometry(1.0, 1.83), vendFaceMat, 0.365, 0.915, 0, { cast: false, receive: false });
+vendFace.rotation.y = Math.PI / 2;
+vendGroup.add(vendFace);
+// 顶部灯箱
+box(vendGroup, 0.74, 0.14, 1.02, std(0x1d63a8, 0.4, 0.2), 0, 1.9, 0, { outline: 1.2 });
+// 侧板散热格栅
+box(vendGroup, 0.02, 0.9, 0.62, std(0x9aa4ad, 0.5, 0.3), -0.37, 0.7, 0, { cast: false });
+// 取货口下方的地面接水盘
+box(vendGroup, 0.5, 0.04, 0.8, std(0x3a4148, 0.5, 0.3), 0.5, 0.02, 0, { cast: false });
+// 贩卖机旁边的回收箱
+const recycle = box(scene, 0.42, 0.72, 0.42, std(0x2f6fae, 0.5, 0.2), 1.9, WALK_H + 0.36, -0.95, { outline: 1.3 });
+const recycleHole = mesh(new THREE.CylinderGeometry(0.09, 0.09, 0.05, 14), new THREE.MeshBasicMaterial({ color: 0x08111a }), 1.9, WALK_H + 0.66, -0.74, { cast: false, receive: false });
+recycleHole.rotation.x = Math.PI / 2;
+scene.add(recycleHole);
+
+/* —— 自行车 —— */
+function buildBicycle() {
+  const g = new THREE.Group();
+  const frameM = std(0x2b3a45, 0.42, 0.65, { envMapIntensity: 1.2 });
+  const tireM = std(0x15191d, 0.72, 0.1);
+  const chromeM = std(0xb9c2c9, 0.24, 0.9, { envMapIntensity: 1.4 });
+  const wheelR = 0.31;
+  const wheels = [];
+  for (const wx of [-0.52, 0.52]) {
+    const w = new THREE.Group();
+    w.position.set(wx, wheelR, 0);
+    const tire = mesh(new THREE.TorusGeometry(wheelR, 0.022, 6, 24), tireM, 0, 0, 0);
+    w.add(tire);
+    // 辐条
+    const spokeM = new THREE.LineBasicMaterial({ color: 0x9aa3aa, transparent: true, opacity: 0.85 });
+    const pts = [];
+    for (let i = 0; i < 10; i++) {
+      const a = i / 10 * Math.PI * 2;
+      pts.push(new THREE.Vector3(0, 0, 0), new THREE.Vector3(Math.cos(a) * wheelR * 0.94, Math.sin(a) * wheelR * 0.94, 0));
+    }
+    const sg = new THREE.BufferGeometry().setFromPoints(pts);
+    w.add(new THREE.LineSegments(sg, spokeM));
+    const hub = mesh(new THREE.CylinderGeometry(0.03, 0.03, 0.06, 10), chromeM, 0, 0, 0);
+    hub.rotation.x = Math.PI / 2;
+    w.add(hub);
+    g.add(w); wheels.push(w);
+  }
+  // 车架
+  const tube = (x1, y1, x2, y2, r = 0.018) => {
+    const dx = x2 - x1, dy = y2 - y1;
+    const len = Math.hypot(dx, dy);
+    const m = mesh(new THREE.CylinderGeometry(r, r, len, 7), frameM, (x1 + x2) / 2, (y1 + y2) / 2, 0, { outline: 1.0 });
+    m.rotation.z = -Math.atan2(dx, dy);
+    g.add(m);
+    return m;
+  };
+  tube(-0.52, 0.31, 0.06, 0.62);    // 下管
+  tube(-0.52, 0.31, -0.2, 0.66);    // 后下叉
+  tube(0.06, 0.62, -0.2, 0.66);     // 上管
+  tube(-0.2, 0.66, -0.2, 0.3);      // 立管
+  tube(0.06, 0.62, 0.42, 0.72, 0.02); // 前叉
+  tube(0.42, 0.72, 0.52, 0.31, 0.016);
+  // 车把
+  const bar = mesh(new THREE.CylinderGeometry(0.016, 0.016, 0.36, 8), chromeM, 0.44, 0.76, 0);
+  bar.rotation.x = Math.PI / 2;
+  g.add(bar);
+  // 车座
+  const saddle = mesh(new THREE.SphereGeometry(0.1, 10, 8), std(0x2a2018, 0.7, 0), -0.22, 0.75, 0);
+  saddle.scale.set(1.5, 0.45, 1.0);
+  g.add(saddle);
+  // 前车筐
+  const basket = new THREE.Group();
+  basket.position.set(0.56, 0.55, 0);
+  const basketMat = new THREE.MeshStandardMaterial({ color: 0xc9ced3, roughness: 0.5, metalness: 0.6, wireframe: true });
+  const bm = mesh(new THREE.BoxGeometry(0.26, 0.2, 0.3), basketMat, 0, 0, 0, { cast: false });
+  basket.add(bm);
+  g.add(basket);
+  // 挡泥板
+  const fender = mesh(new THREE.TorusGeometry(wheelR + 0.03, 0.02, 5, 16, Math.PI * 0.7), frameM, 0.52, wheelR, 0, { cast: false });
+  fender.rotation.z = 0.2;
+  g.add(fender);
+  // 脚撑
+  const stand = mesh(new THREE.CylinderGeometry(0.012, 0.012, 0.34, 6), chromeM, 0.0, 0.17, -0.06);
+  stand.rotation.x = 0.35;
+  g.add(stand);
+  return g;
+}
+const bicycle = buildBicycle();
+bicycle.position.set(-2.92, WALK_H, 1.92);
+bicycle.rotation.y = -0.12;
+bicycle.rotation.z = 0.07;
+scene.add(bicycle);
+
+/* —— 雨伞架 —— */
+const umbrellaGroup = new THREE.Group();
+umbrellaGroup.position.set(-1.5, WALK_H, 2.06);
+scene.add(umbrellaGroup);
+const standMat = std(0x9aa2a8, 0.4, 0.7, { envMapIntensity: 1.2 });
+const stand = mesh(new THREE.CylinderGeometry(0.15, 0.13, 0.5, 14, 1, true), standMat, 0, 0.25, 0);
+stand.material.side = THREE.DoubleSide;
+outline(stand, 1.3);
+umbrellaGroup.add(stand);
+const standRing = mesh(new THREE.TorusGeometry(0.15, 0.012, 6, 18), standMat, 0, 0.5, 0);
+standRing.rotation.x = -Math.PI / 2;
+umbrellaGroup.add(standRing);
+const umbColors = [0x1f3550, 0x8f2f3a, 0x2c4a3c];
+for (let i = 0; i < 3; i++) {
+  const a = i / 3 * Math.PI * 2 + 0.4;
+  const ux = Math.cos(a) * 0.08, uz = Math.sin(a) * 0.08;
+  const rod = mesh(new THREE.CylinderGeometry(0.008, 0.008, 0.62, 6), std(0x2a2f35, 0.5, 0.5), ux, 0.31, uz);
+  rod.rotation.z = ux * 0.9; rod.rotation.x = -uz * 0.9;
+  umbrellaGroup.add(rod);
+  const can = mesh(new THREE.ConeGeometry(0.055, 0.5, 8, 1, true), std(umbColors[i], 0.65, 0.05), ux * 1.4, 0.28, uz * 1.4);
+  can.material.side = THREE.DoubleSide;
+  umbrellaGroup.add(can);
+  const handle = mesh(new THREE.TorusGeometry(0.026, 0.008, 5, 10, Math.PI), std(0x3a3f45, 0.5, 0.4), ux, 0.63, uz);
+  umbrellaGroup.add(handle);
+}
+
+/* —— 路灯（立杆 + 弯臂 + 灯头）—— */
+const lampGroup = new THREE.Group();
+scene.add(lampGroup);
+const poleMat = std(0x4a5158, 0.45, 0.6, { envMapIntensity: 1.1 });
+const LAMP_X = 2.44, LAMP_Z = -2.95;
+const lampPole = mesh(new THREE.CylinderGeometry(0.042, 0.062, 4.15, 12), poleMat, LAMP_X, WALK_H + 2.075, LAMP_Z);
+outline(lampPole, 1.4);
+lampGroup.add(lampPole);
+box(lampGroup, 0.15, 0.15, 0.15, poleMat, LAMP_X, WALK_H + 0.07, LAMP_Z, { outline: 1.3 });
+const armCurve = new THREE.CatmullRomCurve3([
+  new THREE.Vector3(LAMP_X, WALK_H + 4.05, LAMP_Z),
+  new THREE.Vector3(LAMP_X + 0.22, WALK_H + 4.28, LAMP_Z - 0.02),
+  new THREE.Vector3(LAMP_X + 0.55, WALK_H + 4.3, LAMP_Z - 0.04)
+]);
+const arm = mesh(new THREE.TubeGeometry(armCurve, 16, 0.04, 6, false), poleMat, 0, 0, 0);
+outline(arm, 1.3);
+lampGroup.add(arm);
+// 灯头
+const lampHead = new THREE.Group();
+lampHead.position.set(LAMP_X + 0.66, WALK_H + 4.29, LAMP_Z - 0.04);
+lampGroup.add(lampHead);
+const lampFill = new THREE.PointLight(0xffb877, 7, 5.5, 2);
+lampFill.position.set(LAMP_X + 0.62, WALK_H + 3.92, LAMP_Z);
+lampGroup.add(lampFill);
+const headShell = rbox(lampHead, 0.46, 0.2, 0.34, 0.05, std(0x394047, 0.4, 0.5), 0, 0.1, 0, { outline: 1.5 });
+const lampGlowMat = new THREE.MeshBasicMaterial({ color: 0xffe0b0 });
+box(lampHead, 0.4, 0.02, 0.28, lampGlowMat, 0, -0.005, 0, { cast: false, receive: false });
+box(lampHead, 0.48, 0.04, 0.36, std(0x2e353b, 0.4, 0.5), 0, 0.21, 0, { outline: 1.2 });
+
+/* —— 电线杆与电线 —— */
+const poleGroup = new THREE.Group();
+scene.add(poleGroup);
+const concreteMat = std(0x8b8d8c, 0.72, 0.05, { map: concreteTex, color: 0xa9aaa6 });
+function utilityPole(x, z, h, withTransformer) {
+  const g = new THREE.Group();
+  g.position.set(x, WALK_H, z);
+  poleGroup.add(g);
+  const p = mesh(new THREE.CylinderGeometry(0.085, 0.12, h, 10), concreteMat, 0, h / 2, 0);
+  outline(p, 1.4);
+  g.add(p);
+  // 横担
+  const armY = h - 0.55;
+  box(g, 1.7, 0.07, 0.09, std(0x5c5145, 0.6, 0.2), 0, armY, 0, { outline: 1.2 });
+  box(g, 1.3, 0.06, 0.08, std(0x5c5145, 0.6, 0.2), 0, armY - 0.55, 0, { outline: 1.1 });
+  // 绝缘子
+  for (const ix of [-0.68, 0, 0.68]) {
+    const ins = mesh(new THREE.CylinderGeometry(0.045, 0.055, 0.12, 8), std(0x6d7f8a, 0.4, 0.2), ix, armY + 0.09, 0);
+    g.add(ins);
+  }
+  // 变压器
+  if (withTransformer) {
+    const tr = mesh(new THREE.CylinderGeometry(0.2, 0.2, 0.55, 12), std(0x6f7a80, 0.55, 0.35), 0.3, h - 1.45, 0.02);
+    outline(tr, 1.4);
+    g.add(tr);
+    box(g, 0.5, 0.05, 0.3, std(0x4c565c, 0.5, 0.3), 0.3, h - 1.16, 0.02, { cast: false });
+  }
+  // 脚钉与铭牌
+  for (let i = 0; i < 7; i++) {
+    const st = mesh(new THREE.CylinderGeometry(0.012, 0.012, 0.14, 6), std(0x767c80, 0.4, 0.6), 0.1, 1.1 + i * 0.55, 0);
+    st.rotation.z = Math.PI / 2;
+    g.add(st);
+  }
+  const plate = mesh(new THREE.PlaneGeometry(0.16, 0.22), new THREE.MeshBasicMaterial({ map: canvasTexture(128, 176, (gg, w, hh) => {
+    gg.fillStyle = '#e8e6dc'; gg.fillRect(0, 0, w, hh);
+    gg.fillStyle = '#2b3238'; gg.font = '700 34px "Yu Gothic", sans-serif';
+    gg.textAlign = 'center'; gg.fillText('電柱', w / 2, hh * 0.4);
+    gg.font = '700 22px Arial'; gg.fillText('No.12', w / 2, hh * 0.7);
+  }) }), 0.09, 2.4, 0.02, { cast: false, receive: false });
+  plate.rotation.y = Math.PI / 2;
+  g.add(plate);
+  // 电线支架管
+  const pipe = mesh(new THREE.CylinderGeometry(0.02, 0.02, h - 1.2, 6), std(0x3d444a, 0.5, 0.5), -0.1, h / 2 + 0.4, 0.09);
+  g.add(pipe);
+  return { group: g, top: new THREE.Vector3(x, WALK_H + h - 0.55, z) };
+}
+const poleA = utilityPole(-5.15, 2.15, 6.2, true);
+const poleB = utilityPole(2.35, -4.85, 6.0, false);
+
+/* 电线：跨街的 3 根 + 入户线 */
+const wireMat = new THREE.LineBasicMaterial({ color: 0x14181d, transparent: true, opacity: 0.95 });
+function wire(p1, p2, sag, points = 22) {
+  const pts = [];
+  for (let i = 0; i <= points; i++) {
+    const t = i / points;
+    const x = THREE.MathUtils.lerp(p1.x, p2.x, t);
+    const z = THREE.MathUtils.lerp(p1.z, p2.z, t);
+    const y = THREE.MathUtils.lerp(p1.y, p2.y, t) - Math.sin(t * Math.PI) * sag;
+    pts.push(new THREE.Vector3(x, y, z));
+  }
+  const geo = new THREE.BufferGeometry().setFromPoints(pts);
+  const line = new THREE.Line(geo, wireMat);
+  scene.add(line);
+  return line;
+}
+const aTop = poleA.top, bTop = poleB.top;
+wire(new THREE.Vector3(-5.85, aTop.y + 0.12, 2.15), new THREE.Vector3(1.65, bTop.y + 0.12, -4.85), 0.42);
+wire(new THREE.Vector3(-5.15, aTop.y + 0.14, 2.15), new THREE.Vector3(2.35, bTop.y + 0.14, -4.85), 0.46);
+wire(new THREE.Vector3(-4.45, aTop.y + 0.1, 2.15), new THREE.Vector3(3.05, bTop.y + 0.1, -4.85), 0.5);
+wire(new THREE.Vector3(-5.15, aTop.y - 0.5, 2.15), new THREE.Vector3(2.35, bTop.y - 0.5, -4.85), 0.55);
+// 入户线：电杆 → 便利店屋顶、公寓
+wire(new THREE.Vector3(-5.15, aTop.y - 1.0, 2.15), new THREE.Vector3(0.95, 3.75, -0.9), 0.25, 14);
+wire(new THREE.Vector3(-5.15, aTop.y - 0.2, 2.15), new THREE.Vector3(-3.2, 6.62, -3.35), 0.22, 12);
+wire(new THREE.Vector3(-4.9, aTop.y + 0.1, 2.15), new THREE.Vector3(-5.35, 3.1, -3.2), 0.12, 10);
+
+/* —— 路牌 —— */
+const signGroup = new THREE.Group();
+signGroup.position.set(2.33, WALK_H, 1.62);
+scene.add(signGroup);
+const sPole = mesh(new THREE.CylinderGeometry(0.032, 0.038, 2.55, 10), std(0x8a9199, 0.35, 0.7), 0, 1.275, 0);
+outline(sPole, 1.2);
+signGroup.add(sPole);
+box(signGroup, 0.94, 0.3, 0.035, std(0x1c5a3c, 0.5, 0.2), 0, 2.35, 0, { outline: 1.2 });
+const sFace = mesh(new THREE.PlaneGeometry(0.92, 0.28), new THREE.MeshBasicMaterial({ map: streetSignTex }), 0, 2.35, 0.022, { cast: false, receive: false });
+signGroup.add(sFace);
+const sFace2 = sFace.clone(); sFace2.rotation.y = Math.PI; sFace2.position.z = -0.022; signGroup.add(sFace2);
+// 小型的「駐車場」指示牌
+const pSignTex = canvasTexture(256, 256, (g, w, h) => {
+  g.fillStyle = '#1d4f8a'; g.fillRect(0, 0, w, h);
+  g.fillStyle = '#f2f6fa'; g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.font = '700 150px Arial'; g.fillText('P', w / 2, h * 0.42);
+  g.font = '700 40px "Yu Gothic", sans-serif'; g.fillText('駐車場', w / 2, h * 0.8);
+});
+const pSign = mesh(new THREE.PlaneGeometry(0.42, 0.42), new THREE.MeshBasicMaterial({ map: pSignTex }), 0, 1.86, 0.024, { cast: false, receive: false });
+signGroup.add(pSign);
+
+/* —— 转角护栏 —— */
+const railMat = std(0xd9dedf, 0.32, 0.8, { envMapIntensity: 1.3 });
+const railBandMat = new THREE.MeshStandardMaterial({ color: 0xf0f2f0, emissive: 0x8a8f7a, emissiveIntensity: 0.25, roughness: 0.5, metalness: 0.2 });
+function railing(x, z, len, ry) {
+  const g = new THREE.Group();
+  g.position.set(x, WALK_H, z);
+  g.rotation.y = ry;
+  scene.add(g);
+  for (const px of [-len / 2, len / 2]) {
+    const post = mesh(new THREE.CylinderGeometry(0.035, 0.04, 0.92, 10), railMat, px, 0.46, 0, { outline: 1.2 });
+    g.add(post);
+    const cap = mesh(new THREE.SphereGeometry(0.042, 8, 6), railMat, px, 0.94, 0);
+    g.add(cap);
+  }
+  for (const py of [0.86, 0.52]) {
+    const bar = mesh(new THREE.CylinderGeometry(0.026, 0.026, len, 8), railMat, 0, py, 0, { outline: 1.1 });
+    bar.rotation.z = Math.PI / 2;
+    g.add(bar);
+    // 反光带
+    for (const s of [-0.28, 0.28]) {
+      const band = mesh(new THREE.CylinderGeometry(0.0275, 0.0275, 0.14, 8), railBandMat, s * len, py, 0, { cast: false, receive: false });
+      band.rotation.z = Math.PI / 2;
+      g.add(band);
+    }
+  }
+  return g;
+}
+railing(-3.05, 2.55, 2.8, 0);
+railing(2.55, -1.7, 1.7, Math.PI / 2);
+
+/* —— 停车位的轮挡与编号 —— */
+for (let i = 0; i < 3; i++) {
+  const px = -4.0 + i * 1.0;
+  box(scene, 0.5, 0.13, 0.16, std(0xb4b1a8, 0.6, 0.05), px, 0.065, 4.32, { outline: 1.1 });
+}
+const bayNumTex = (n) => canvasTexture(128, 128, (g, w, h) => {
+  g.fillStyle = 'rgba(0,0,0,0)'; g.fillRect(0, 0, w, h);
+  g.fillStyle = '#dfe4e7'; g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.font = '700 90px Arial'; g.fillText(String(n), w / 2, h / 2);
+});
+for (let i = 0; i < 3; i++) {
+  const nm = mesh(new THREE.PlaneGeometry(0.3, 0.3), new THREE.MeshBasicMaterial({ map: bayNumTex(i + 1), transparent: true }), -4.0 + i * 1.0, 0.007, 3.3, { cast: false, receive: false });
+  nm.rotation.x = -Math.PI / 2;
+  nm.rotation.z = Math.PI;
+  scene.add(nm);
+}
+
+/* —— 交通信号灯（远处，挂在电线杆 B 上，微弱循环）—— */
+const signalGroup = new THREE.Group();
+signalGroup.position.set(2.35, WALK_H, -4.85);
+scene.add(signalGroup);
+// 横臂
+const sigArm = mesh(new THREE.CylinderGeometry(0.038, 0.038, 1.5, 8), std(0x6f767d, 0.4, 0.65), 0.72, 4.62, 0);
+sigArm.rotation.z = Math.PI / 2;
+signalGroup.add(sigArm);
+// 车灯箱
+const sigHead = new THREE.Group();
+sigHead.position.set(1.3, 4.12, 0);
+signalGroup.add(sigHead);
+box(sigHead, 0.92, 0.3, 0.2, std(0x2f363c, 0.4, 0.4), 0, 0, 0, { outline: 1.4 });
+box(sigHead, 1.02, 0.46, 0.03, std(0x1c2226, 0.7, 0.15), 0, 0, -0.11, { cast: false });
+const lensGeo = new THREE.CylinderGeometry(0.095, 0.095, 0.04, 16);
+const lensColors = [0x2fa860, 0xe0b13c, 0xd0453c];
+const lensMats = lensColors.map(c => new THREE.MeshBasicMaterial({ color: c }));
+const lensMatsOff = lensColors.map(c => new THREE.MeshStandardMaterial({ color: new THREE.Color(c).multiplyScalar(0.18), roughness: 0.5, metalness: 0.2 }));
+const lenses = [];
+for (let i = 0; i < 3; i++) {
+  const lx = 0.28 - i * 0.28;
+  const lens = mesh(lensGeo, lensMatsOff[i], lx, 0, 0.12, { cast: false, receive: false });
+  lens.rotation.x = Math.PI / 2;
+  sigHead.add(lens);
+  lenses.push(lens);
+  // 遮光罩
+  const hood = mesh(new THREE.CylinderGeometry(0.12, 0.115, 0.09, 12, 1, true), std(0x22282d, 0.5, 0.3), lx, 0, 0.15, { cast: false });
+  hood.rotation.x = Math.PI / 2;
+  hood.material.side = THREE.DoubleSide;
+  sigHead.add(hood);
+}
+// 行人信号
+const pedHead = box(signalGroup, 0.22, 0.42, 0.14, std(0x2f363c, 0.4, 0.4), 0, 2.95, 0.13, { outline: 1.1 });
+const pedLens = mesh(new THREE.PlaneGeometry(0.16, 0.34), new THREE.MeshBasicMaterial({ color: 0x8fe0a8 }), 0, 2.95, 0.205, { cast: false, receive: false });
+signalGroup.add(pedLens);
+
+/* ---------------------------------------------------------------------
+   7.1 公告栏 / 海报栏（店墙左侧）
+   ------------------------------------------------------------------ */
+const bulletin = new THREE.Group();
+bulletin.position.set(-4.06, WALK_H, 1.47);
+scene.add(bulletin);
+box(bulletin, 0.98, 0.78, 0.05, std(0x5b4a34, 0.65, 0.05), 0, 1.55, 0.03, { outline: 1.3 });
+const corkFace = mesh(new THREE.PlaneGeometry(0.9, 0.7), new THREE.MeshStandardMaterial({ map: corkTex, roughness: 0.9 }), 0, 1.55, 0.058, { cast: false, receive: false });
+bulletin.add(corkFace);
+box(bulletin, 1.06, 0.06, 0.16, std(0x4a3d2c, 0.6, 0.1), 0, 1.98, 0.08, { outline: 1.2 });
+// 上面的海报
+const bp = [
+  { t: posterTex[0], x: -0.24, y: 1.66, w: 0.28, h: 0.4, r: -0.03 },
+  { t: posterTex[1], x: 0.1, y: 1.62, w: 0.3, h: 0.42, r: 0.025 },
+  { t: posterTex[2], x: 0.34, y: 1.42, w: 0.2, h: 0.28, r: -0.05 }
+];
+for (const p of bp) {
+  const pl = mesh(new THREE.PlaneGeometry(p.w, p.h), new THREE.MeshBasicMaterial({ map: p.t }), p.x, p.y, 0.06, { cast: false, receive: false });
+  pl.rotation.z = p.r;
+  bulletin.add(pl);
+  // 图钉
+  const pin = mesh(new THREE.SphereGeometry(0.008, 6, 6), new THREE.MeshBasicMaterial({ color: 0xd94f45 }), p.x, p.y + p.h * 0.45, 0.065, { cast: false, receive: false });
+  bulletin.add(pin);
+}
+
+/* —— 空调外机（小巷墙、屋顶、公寓）—— */
+function acUnit(x, y, z, ry = 0, scale = 1) {
+  const g = new THREE.Group();
+  g.position.set(x, y, z);
+  g.rotation.y = ry;
+  g.scale.setScalar(scale);
+  scene.add(g);
+  const shell = rbox(g, 0.72, 0.5, 0.28, 0.03, std(0xd8d6cc, 0.55, 0.1), 0, 0.28, 0, { outline: 1.3 });
+  const grill = mesh(new THREE.TorusGeometry(0.16, 0.012, 5, 20), std(0x8d8c85, 0.5, 0.3), 0.1, 0.28, 0.145, { cast: false });
+  g.add(grill);
+  const fan = mesh(new THREE.CircleGeometry(0.15, 18), new THREE.MeshBasicMaterial({ color: 0x2a2d31 }), 0.1, 0.28, 0.142, { cast: false, receive: false });
+  g.add(fan);
+  // 风扇叶片（静态）
+  for (let i = 0; i < 4; i++) {
+    const bl = mesh(new THREE.PlaneGeometry(0.12, 0.035), std(0x565b60, 0.6, 0.1), 0.1, 0.28, 0.147, { cast: false, receive: false });
+    bl.rotation.z = i * Math.PI / 2 + 0.4;
+    bl.translateX(0.06);
+    g.add(bl);
+  }
+  // 支架
+  box(g, 0.7, 0.04, 0.3, std(0x5a6167, 0.5, 0.5), 0, 0.02, 0, { cast: false });
+  box(g, 0.04, 0.5, 0.04, std(0x5a6167, 0.5, 0.5), -0.22, -0.25, 0.08, { cast: false });
+  box(g, 0.04, 0.5, 0.04, std(0x5a6167, 0.5, 0.5), 0.22, -0.25, 0.08, { cast: false });
+  return g;
+}
+acUnit(-5.42, 1.05, 0.55, Math.PI / 2);
+acUnit(-5.42, 1.05, 1.55, Math.PI / 2);
+acUnit(-0.5, 3.62, -1.2, 0, 1.05);          // 屋顶
+acUnit(0.2, 3.62, -2.2, 0.2, 0.9);
+
+/* ---------------------------------------------------------------------
+   7.2 小巷
+   ------------------------------------------------------------------ */
+/* 围墙 */
+const blockTex = canvasTexture(256, 256, (g, w, h) => {
+  g.fillStyle = '#8e8b84'; g.fillRect(0, 0, w, h);
+  const rows = 8, bh = h / rows;
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < 6; c++) {
+      const off = r % 2 ? 21 : 0;
+      const v = 120 + Math.floor(rnd() * 26);
+      g.fillStyle = `rgb(${v},${v - 2},${v - 6})`;
+      g.fillRect(c * 42 + off, r * bh + 1.5, 40, bh - 3);
+    }
+  }
+  g.strokeStyle = 'rgba(60,58,54,0.35)'; g.lineWidth = 1;
+  for (let r = 0; r <= rows; r++) { g.beginPath(); g.moveTo(0, r * bh); g.lineTo(w, r * bh); g.stroke(); }
+  noiseFill(g, w, h, 900, 1.6, '240,238,230');
+}, { repeat: [1, 3] });
+const wallAlley = box(scene, 0.14, 2.15, 5.8, std(0xffffff, 0.75, 0.02, { map: blockTex, color: 0xb3aea4, envMapIntensity: 0.6 }),
+  -5.52, WALK_H + 1.075, -0.4, { outline: 1.6 });
+// 压顶
+box(scene, 0.2, 0.08, 5.8, std(0x8f8a80, 0.7, 0.02), -5.52, WALK_H + 2.18, -0.4, { outline: 1.2 });
+
+/* 巷子尽头的门与灯 */
+box(scene, 0.78, 2.0, 0.1, std(0x4e5a5f, 0.6, 0.2), -5.1, WALK_H + 1.0, -3.24, { outline: 1.4 });
+box(scene, 0.62, 1.82, 0.04, std(0x3d484d, 0.6, 0.2), -5.1, WALK_H + 0.96, -3.18, { outline: 1.2 });
+const knob = mesh(new THREE.SphereGeometry(0.028, 8, 8), std(0xb0a173, 0.35, 0.8), -4.86, WALK_H + 0.98, -3.14);
+scene.add(knob);
+box(scene, 0.05, 0.06, 0.34, new THREE.MeshBasicMaterial({ color: 0xd8f0ff }), -5.1, WALK_H + 2.25, -3.2, { cast: false, receive: false });
+const alleyTube = mesh(new THREE.CylinderGeometry(0.025, 0.025, 0.34, 8), new THREE.MeshBasicMaterial({ color: 0xe8f8ff }), -5.1, WALK_H + 2.25, -3.2);
+alleyTube.rotation.x = Math.PI / 2;
+scene.add(alleyTube);
+
+/* 巷子里的杂物：啤酒箱、水桶、拖把 */
+const crateTex = canvasTexture(256, 256, (g, w, h) => {
+  g.fillStyle = '#c8a34c'; g.fillRect(0, 0, w, h);
+  for (let i = 0; i < 8; i++) {
+    g.fillStyle = `rgba(120,88,32,${0.08 + rnd() * 0.12})`;
+    g.fillRect(0, i * h / 8, w, 3);
+  }
+  g.fillStyle = '#8a3a2c'; g.font = '700 40px "Yu Gothic", sans-serif'; g.textAlign = 'center';
+  g.fillText('BEER', w / 2, h * 0.6);
+}, { repeat: [1, 1] });
+const crateMat = std(0xffffff, 0.7, 0.02, { map: crateTex, color: 0xd9c79a });
+for (let i = 0; i < 3; i++) {
+  for (let j = 0; j < 2; j++) {
+    box(scene, 0.42, 0.28, 0.32, crateMat, -5.22 + j * 0.02, WALK_H + 0.14 + i * 0.29, 0.85 - j * 0.36, { outline: 1.3 });
+  }
+}
+const bucket = mesh(new THREE.CylinderGeometry(0.15, 0.12, 0.3, 14), std(0x3a6f8a, 0.6, 0.1), -5.2, WALK_H + 0.15, -0.6);
+outline(bucket, 1.2);
+scene.add(bucket);
+
+/* 窄巷上方的晾衣杆与雨棚 */
+const alleyPipe = mesh(new THREE.CylinderGeometry(0.03, 0.03, 1.9, 8), std(0x7a8086, 0.45, 0.6), -5.15, 2.55, 0.1);
+alleyPipe.rotation.z = Math.PI / 2;
+alleyPipe.rotation.y = Math.PI / 2;
+scene.add(alleyPipe);
+
+/* 小巷口的小灯（暖色裸灯泡） */
+const bulbGroup = new THREE.Group();
+bulbGroup.position.set(-5.1, 2.2, 1.0);
+scene.add(bulbGroup);
+const bulbWire = mesh(new THREE.CylinderGeometry(0.006, 0.006, 0.5, 5), std(0x22262b, 0.6, 0.2), 0, 0.25, 0);
+bulbGroup.add(bulbWire);
+const bulb = mesh(new THREE.SphereGeometry(0.055, 10, 8), new THREE.MeshBasicMaterial({ color: 0xffc079 }), 0, -0.02, 0);
+bulbGroup.add(bulb);
+const bulbShade = mesh(new THREE.ConeGeometry(0.11, 0.1, 12, 1, true), std(0x2d3a3f, 0.6, 0.2), 0, 0.08, 0);
+bulbShade.material.side = THREE.DoubleSide;
+bulbGroup.add(bulbShade);
+
+/* ---------------------------------------------------------------------
+   8. 背景公寓楼（两层，背街老公寓）
+   ------------------------------------------------------------------ */
+const aptGroup = new THREE.Group();
+scene.add(aptGroup);
+const aptWallMat = std(0x7d8085, 0.78, 0.02, { map: concreteTex, color: 0x7c8087, envMapIntensity: 0.5 });
+const aptWall2 = std(0x7a7c81, 0.8, 0.02, { map: concreteTex, color: 0x82858b });
+// 主体
+box(aptGroup, 7.05, 6.2, 2.3, aptWallMat, -2.075, 3.1, -4.45, { outline: 1.8 });
+// 腰线
+box(aptGroup, 7.09, 0.12, 2.34, aptWall2, -2.075, 3.02, -4.45, { cast: false });
+// 面向镜头的一层窗（z = -3.3）
+const winLitMat = new THREE.MeshBasicMaterial({ color: 0xffd49a });
+const winDimMat = new THREE.MeshBasicMaterial({ color: 0xc79a5f });
+const winDarkMat = new THREE.MeshBasicMaterial({ color: 0x101821 });
+const winBlueMat = new THREE.MeshBasicMaterial({ color: 0x9fc0d8 });
+function aptWindow(x, y, lit, z = -3.27, ry = 0) {
+  const g = new THREE.Group();
+  g.position.set(x, y, z);
+  g.rotation.y = ry;
+  aptGroup.add(g);
+  box(g, 0.86, 1.06, 0.08, std(0x6d7075, 0.6, 0.2), 0, 0, 0, { outline: 1.2 });
+  const m = lit === 2 ? winDarkMat : (lit === 1 ? winLitMat : winDimMat);
+  const pane = mesh(new THREE.PlaneGeometry(0.74, 0.94), m, 0, 0, 0.05, { cast: false, receive: false });
+  g.add(pane);
+  // 窗框十字
+  box(g, 0.04, 0.94, 0.03, std(0x9a9da1, 0.5, 0.4), 0, 0, 0.055, { cast: false });
+  box(g, 0.74, 0.04, 0.03, std(0x9a9da1, 0.5, 0.4), 0, 0, 0.055, { cast: false });
+  if (lit === 1) {
+    // 窗帘
+    box(g, 0.3, 0.9, 0.02, std(0xe8dcc0, 0.9, 0), 0.2, 0, 0.045, { cast: false, receive: false });
+  }
+  return g;
+}
+const aptWinSet = [
+  [-4.6, 4.35, 1], [-2.8, 4.35, 2], [-0.9, 4.35, 2], [0.9, 4.35, 0],
+  [-4.6, 5.55, 0], [-2.8, 5.55, 1], [-0.9, 5.55, 2], [0.9, 5.55, 1]
+];
+for (const [x, y, l] of aptWinSet) aptWindow(x, y, l);
+// 背面（北侧）也留一排窗，旋转视角时不至于是一面死墙
+const aptWinBack = [ [-4.6, 4.35, 0], [-2.7, 4.35, 1], [-0.7, 4.35, 2], [1.0, 4.35, 0], [-4.6, 5.55, 2], [-2.7, 5.55, 0], [-0.7, 5.55, 1], [1.0, 5.55, 2] ];
+for (const [x, y, l] of aptWinBack) aptWindow(x, y, l, -5.63, Math.PI);
+// 背面补光：让背街不至于全黑
+const backFill = new THREE.PointLight(0x8fb0d8, 9.0, 16, 2);
+backFill.position.set(-2.0, 3.6, -7.2);
+backFill.userData.noAssemble = true;
+scene.add(backFill);
+// 背面：落水管、后门、门头灯
+const backPipe = mesh(new THREE.CylinderGeometry(0.055, 0.055, 6.1, 8), std(0x6b6f74, 0.6, 0.35), 1.42, 3.05, -5.66);
+aptGroup.add(backPipe);
+box(aptGroup, 0.92, 2.0, 0.07, std(0x4c5157, 0.7, 0.1), 0.75, 1.02, -5.64, { outline: 1.2 });
+box(aptGroup, 1.06, 0.1, 0.16, std(0x6b6f74, 0.6, 0.2), 0.75, 2.06, -5.66, { cast: false });
+const backLamp = mesh(new THREE.BoxGeometry(0.16, 0.08, 0.12), new THREE.MeshBasicMaterial({ color: 0xffd7a0 }), 0.75, 2.16, -5.68, { cast: false, receive: false });
+aptGroup.add(backLamp);
+const backLampLight = new THREE.PointLight(0xffb877, 6.0, 3.8, 2);
+backLampLight.position.set(0.75, 2.1, -5.5);
+backLampLight.userData.noAssemble = true;
+aptGroup.add(backLampLight);
+// 阳台（二层）
+function balcony(x, y, w) {
+  const g = new THREE.Group();
+  g.position.set(x, y, -3.15);
+  aptGroup.add(g);
+  box(g, w, 0.1, 0.6, std(0x7b8086, 0.7, 0.05), 0, 0, 0.26, { outline: 1.3 });
+  // 栏杆
+  box(g, w, 0.045, 0.045, std(0x6f7276, 0.4, 0.6), 0, 0.5, 0.54, { cast: false });
+  for (let i = 0; i <= 12; i++) {
+    const bx = -w / 2 + (w / 12) * i;
+    box(g, 0.022, 0.5, 0.022, std(0x6f7276, 0.4, 0.6), bx, 0.25, 0.54, { cast: false });
+  }
+  // 阳台上的杂物
+  if (x > -1.5) {
+    box(g, 0.4, 0.46, 0.28, std(0xcfcabd, 0.75, 0.05), -0.95, 0.28, 0.26, { outline: 1.1 });
+    const plant = mesh(new THREE.SphereGeometry(0.13, 8, 6), std(0x3f6b48, 0.8, 0.02), -0.6, 0.5, 0.3);
+    g.add(plant);
+  } else {
+    box(g, 0.34, 0.38, 0.26, std(0x4f6b5e, 0.8, 0.02), 0.72, 0.24, 0.26, { outline: 1.1 });
+  }
+  return g;
+}
+balcony(-3.7, 3.3, 2.6);
+balcony(-0.4, 3.3, 2.6);
+// 空调外机在阳台
+acUnit(-4.55, 3.42, -2.9, 0, 0.8);
+acUnit(0.55, 3.42, -2.92, 0.15, 0.72);
+// 屋顶：水箱、楼梯间、天线
+box(aptGroup, 7.05, 0.25, 2.3, std(0x76787d, 0.8, 0.05), -2.075, 6.25, -4.45, { cast: false });
+box(aptGroup, 7.09, 0.2, 0.14, aptWall2, -2.075, 6.4, -3.32, { cast: false });
+const tank = mesh(new THREE.CylinderGeometry(0.44, 0.44, 0.62, 14), std(0x9fa19f, 0.6, 0.15), -4.0, 6.68, -4.6);
+outline(tank, 1.4);
+aptGroup.add(tank);
+for (const [dx, dz] of [[-0.36, -0.36], [0.36, -0.36], [-0.36, 0.36], [0.36, 0.36]]) {
+  const leg = mesh(new THREE.CylinderGeometry(0.028, 0.028, 0.45, 6), std(0x6a6d70, 0.5, 0.5), -4.0 + dx, 6.42, -4.6 + dz);
+  aptGroup.add(leg);
+}
+box(aptGroup, 1.3, 0.7, 1.15, std(0x85878b, 0.75, 0.05), 0.35, 6.72, -4.6, { outline: 1.4 });
+// 天线
+const antPts = [new THREE.Vector3(0.35, 7.1, -4.6), new THREE.Vector3(0.35, 8.1, -4.6)];
+const ant = new THREE.Line(new THREE.BufferGeometry().setFromPoints(antPts), new THREE.LineBasicMaterial({ color: 0x4c5157 }));
+aptGroup.add(ant);
+for (let i = 0; i < 5; i++) {
+  const y = 7.35 + i * 0.16;
+  const bar = mesh(new THREE.CylinderGeometry(0.007, 0.007, 0.46 - i * 0.055, 4), std(0x4c5157, 0.5, 0.6), 0.35, y, -4.6, { cast: false });
+  bar.rotation.z = Math.PI / 2;
+  aptGroup.add(bar);
+}
+// 落水管
+for (const dx of [-5.4, 1.25]) {
+  const dp = mesh(new THREE.CylinderGeometry(0.042, 0.042, 6.2, 8), std(0x7e8185, 0.6, 0.3), dx, 3.1, -3.33);
+  aptGroup.add(dp);
+}
+// 一层入口的小雨棚与暖灯
+box(aptGroup, 1.1, 0.06, 0.55, std(0x5d6167, 0.5, 0.3), 0.9, 2.5, -3.0, { outline: 1.1 });
+const aptLamp = mesh(new THREE.SphereGeometry(0.055, 8, 6), new THREE.MeshBasicMaterial({ color: 0xffe3b0 }), 0.9, 2.4, -2.86, { cast: false, receive: false });
+aptGroup.add(aptLamp);
+
+/* ---------------------------------------------------------------------
+   9. 雨、滴水、涟漪、雾气
+   ------------------------------------------------------------------ */
+const RAIN_N = 1900;
+const rainGeo = new THREE.BufferGeometry();
+{
+  const pos = new Float32Array(RAIN_N * 2 * 3);
+  const aBase = new Float32Array(RAIN_N * 2);
+  const aTip = new Float32Array(RAIN_N * 2);
+  const aSpeed = new Float32Array(RAIN_N * 2);
+  const aPhase = new Float32Array(RAIN_N * 2);
+  for (let i = 0; i < RAIN_N; i++) {
+    const r = 2.2 + rnd() * 6.4;
+    const a = rnd() * Math.PI * 2;
+    const x = Math.cos(a) * r * 0.9;
+    const z = Math.sin(a) * r * 0.9;
+    for (let k = 0; k < 2; k++) {
+      const o = (i * 2 + k) * 3;
+      pos[o] = x; pos[o + 1] = 0; pos[o + 2] = z;
+      aBase[i * 2 + k] = rnd();
+      aTip[i * 2 + k] = k;
+      aSpeed[i * 2 + k] = 0.5 + rnd() * 0.9;
+      aPhase[i * 2 + k] = rnd();
+    }
+  }
+  rainGeo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  rainGeo.setAttribute('aBase', new THREE.BufferAttribute(aBase, 1));
+  rainGeo.setAttribute('aTip', new THREE.BufferAttribute(aTip, 1));
+  rainGeo.setAttribute('aSpeed', new THREE.BufferAttribute(aSpeed, 1));
+  rainGeo.setAttribute('aPhase', new THREE.BufferAttribute(aPhase, 1));
+}
+const rainMat = new THREE.ShaderMaterial({
+  uniforms: {
+    uTime: { value: 0 },
+    uH: { value: 9.5 },
+    uColor: { value: new THREE.Color(0xbcd8f0) },
+    uOpacity: { value: 0.0 }
+  },
+  vertexShader: `
+    attribute float aBase, aTip, aSpeed, aPhase;
+    uniform float uTime, uH;
+    varying float vA;
+    void main(){
+      vec3 p = position;
+      float speed = 6.5 + aSpeed * 5.5;
+      float y = mod(aBase * uH - uTime * speed, uH);
+      p.y = y - 0.45 + aTip * (0.07 + aSpeed * 0.09);
+      p.x += (0.06 + aSpeed * 0.05) * aTip;
+      vec4 mv = modelViewMatrix * vec4(p, 1.0);
+      float d = -mv.z;
+      vA = smoothstep(30.0, 4.0, d) * (0.35 + 0.65 * smoothstep(0.0, 1.6, y)) * (0.5 + aSpeed * 0.5);
+      gl_Position = projectionMatrix * mv;
+    }`,
+  fragmentShader: `
+    uniform vec3 uColor; uniform float uOpacity;
+    varying float vA;
+    void main(){ gl_FragColor = vec4(uColor, uOpacity * vA); }`,
+  transparent: true,
+  blending: THREE.AdditiveBlending,
+  depthWrite: false
+});
+const rain = new THREE.LineSegments(rainGeo, rainMat);
+rain.frustumCulled = false;
+rain.userData.noAssemble = true;
+scene.add(rain);
+
+/* 地面涟漪（着色器程序化环，覆盖整块路面） */
+const rippleMat = new THREE.ShaderMaterial({
+  uniforms: { uTime: { value: 0 }, uOpacity: { value: 0 }, uColor: { value: new THREE.Color(0xa8c8e8) } },
+  vertexShader: `varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }`,
+  fragmentShader: `
+    uniform float uTime, uOpacity; uniform vec3 uColor;
+    varying vec2 vUv;
+    float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+    void main(){
+      vec2 uv = vUv * 11.2;
+      vec2 cell = floor(uv * 1.15);
+      float acc = 0.0;
+      for (int j = -1; j <= 1; j++) {
+        for (int i = -1; i <= 1; i++) {
+          vec2 c = cell + vec2(float(i), float(j));
+          float h1 = hash(c), h2 = hash(c + 17.3);
+          vec2 ctr = c + vec2(0.15 + h1 * 0.7, 0.15 + h2 * 0.7);
+          float d = length(uv - ctr / 1.15 * 1.15);
+          float t = fract(uTime * 0.62 + h1 * 7.0);
+          float rad = t * 0.42;
+          float w = 0.02 + t * 0.03;
+          float ring = smoothstep(w, 0.0, abs(d - rad)) * (1.0 - t) * (1.0 - t);
+          acc += ring;
+        }
+      }
+      acc = clamp(acc, 0.0, 1.0);
+      gl_FragColor = vec4(uColor, acc * uOpacity);
+    }`,
+  transparent: true,
+  blending: THREE.AdditiveBlending,
+  depthWrite: false
+});
+const ripplePlane = mesh(new THREE.PlaneGeometry(11.2, 11.2), rippleMat, 0, 0.016, 0, { cast: false, receive: false });
+ripplePlane.rotation.x = -Math.PI / 2;
+ripplePlane.userData.noAssemble = true;
+scene.add(ripplePlane);
+
+/* 雨棚滴水：6 个水滴 + 落地小环 */
+const dripGroup = new THREE.Group();
+dripGroup.userData.noAssemble = true;
+scene.add(dripGroup);
+const dripMat = new THREE.MeshBasicMaterial({ color: 0xcfe6fa, transparent: true, opacity: 0.65 });
+const drops = [];
+for (let i = 0; i < 6; i++) {
+  const m = mesh(new THREE.SphereGeometry(0.022, 6, 6), dripMat, 0, 2.5, 2.6, { cast: false, receive: false });
+  m.scale.set(0.7, 2.2, 0.7);
+  dripGroup.add(m);
+  drops.push({ mesh: m, x: -1.55 + i * 0.45 + rrange(-0.06, 0.06), t: rnd() * 2, vy: 0, y: 2.5 });
+}
+const dripRingGeo = new THREE.RingGeometry(0.02, 0.035, 16);
+const dripRings = [];
+for (let i = 0; i < 6; i++) {
+  const r = mesh(dripRingGeo, new THREE.MeshBasicMaterial({ color: 0xa8c8e8, transparent: true, opacity: 0, side: THREE.DoubleSide }), 0, 0.02, 0, { cast: false, receive: false });
+  r.rotation.x = -Math.PI / 2;
+  dripGroup.add(r);
+  dripRings.push({ mesh: r, t: 1 });
+}
+
+/* 远处的雨雾粒子 */
+const mistTex = canvasTexture(64, 64, (g, w, h) => {
+  const rg = g.createRadialGradient(w / 2, h / 2, 0, w / 2, h / 2, w / 2);
+  rg.addColorStop(0, 'rgba(190,220,255,0.7)');
+  rg.addColorStop(1, 'rgba(190,220,255,0)');
+  g.fillStyle = rg; g.fillRect(0, 0, w, h);
+});
+const mistGeo = new THREE.BufferGeometry();
+{
+  const n = 420, pos = new Float32Array(n * 3);
+  for (let i = 0; i < n; i++) {
+    pos[i * 3] = rrange(-7, 7);
+    pos[i * 3 + 1] = rrange(0.2, 7);
+    pos[i * 3 + 2] = rrange(-7, 7);
+  }
+  mistGeo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+}
+const mist = new THREE.Points(mistGeo, new THREE.PointsMaterial({
+  map: mistTex, size: 0.5, transparent: true, opacity: 0.0, depthWrite: false,
+  blending: THREE.AdditiveBlending, sizeAttenuation: true, color: 0x8fb4d8
+}));
+mist.userData.noAssemble = true;
+scene.add(mist);
+
+/* 灯光的柔光晕（Sprite，交给泛光） */
+const glowTex = canvasTexture(128, 128, (g, w, h) => {
+  const rg = g.createRadialGradient(w / 2, h / 2, 0, w / 2, h / 2, w / 2);
+  rg.addColorStop(0, 'rgba(255,235,200,1)');
+  rg.addColorStop(0.3, 'rgba(255,210,150,0.5)');
+  rg.addColorStop(1, 'rgba(255,190,120,0)');
+  g.fillStyle = rg; g.fillRect(0, 0, w, h);
+});
+function glowSprite(x, y, z, size, color, opacity = 0.8) {
+  const s = new THREE.Sprite(new THREE.SpriteMaterial({
+    map: glowTex, color, transparent: true, opacity, depthWrite: false, blending: THREE.AdditiveBlending
+  }));
+  s.position.set(x, y, z);
+  s.scale.setScalar(size);
+  s.userData.noAssemble = true;
+  scene.add(s);
+  return s;
+}
+const lampGlow = glowSprite(3.1, WALK_H + 4.2, -3.0, 0.9, 0xffc884, 0.42);
+const vendGlow = glowSprite(2.32, WALK_H + 1.15, -0.15, 0.85, 0xbfe4ff, 0.26);
+const alleyGlow = glowSprite(-5.1, 2.2, 1.0, 0.6, 0xffa860, 0.6);
+
+/* ---------------------------------------------------------------------
+   9.1 动态更新
+   ------------------------------------------------------------------ */
+const flicker = {
+  signBase: 0.26,
+  lampBase: 65,
+  doorT: 0,
+  doorOpen: 0,
+  trafficT: 0,
+  red: false
+};
+function updateDynamics(t, dt) {
+  // 玻璃水痕缓慢下移
+  for (const s of streaks) {
+    s.a.material.map.offset.y = -t * 0.028;
+    s.b.material.map.offset.y = -t * 0.019;
+  }
+  // 招牌极轻微闪烁
+  const f1 = 1 + Math.sin(t * 7.3) * 0.012 + Math.sin(t * 23.7) * 0.008;
+  const glitch = (Math.sin(t * 0.7) > 0.995) ? 0.55 : 1.0;
+  signSouth.mat.emissiveIntensity = flicker.signBase * f1 * glitch;
+  signEast.mat.emissiveIntensity = flicker.signBase * f1 * glitch;
+  signCham.mat.emissiveIntensity = flicker.signBase * f1 * glitch;
+  // 路灯轻微呼吸
+  const lampF = 1 + Math.sin(t * 1.7) * 0.018;
+  lampLight.intensity = flicker.lampBase * lampF;
+  lampGlow.material.opacity = 0.62 + Math.sin(t * 1.9) * 0.05;
+  // 室内暖光呼吸
+  storeLightA.intensity = 13 + Math.sin(t * 0.9) * 0.45;
+  storeLightB.intensity = 10.5 + Math.sin(t * 1.3 + 1) * 0.4;
+  // 自动门：低频开合
+  flicker.doorT += dt;
+  const cycle = 27;
+  const ct = flicker.doorT % cycle;
+  let target = 0;
+  if (ct > 6 && ct < 10.4) target = 1;
+  flicker.doorOpen += (target - flicker.doorOpen) * Math.min(1, dt * 2.4);
+  const slide = flicker.doorOpen * 0.66;
+  doorPanels[0].position.x = -0.775 - slide;
+  doorPanels[1].position.x = 0.025 + slide;
+  // 信号灯循环：绿 12s → 黄 2s → 红 10s
+  flicker.trafficT += dt;
+  const tt = flicker.trafficT % 24;
+  let green = false, yellow = false, red = false;
+  if (tt < 12) green = true; else if (tt < 14) yellow = true; else red = true;
+  lenses[0].material = green ? lensMats[0] : lensMatsOff[0];
+  lenses[1].material = yellow ? lensMats[1] : lensMatsOff[1];
+  lenses[2].material = red ? lensMats[2] : lensMatsOff[2];
+  pedLens.material.color.setHex(green ? 0xff5a4a : 0x8fe0a8);
+  // 雨棚滴水
+  for (let i = 0; i < drops.length; i++) {
+    const d = drops[i];
+    d.t += dt;
+    if (d.y > 0.16 && d.vy > 0) {
+      d.vy += dt * 9.8;
+      d.y -= d.vy * dt;
+      d.mesh.position.set(d.x, d.y, 2.62);
+      d.mesh.scale.y = 1.4 + d.vy * 0.22;
+    } else {
+      if (d.vy > 0) {
+        // 落地
+        const ring = dripRings[i];
+        ring.t = 0;
+        ring.mesh.position.set(d.x, 0.025, 2.62);
+      }
+      d.t = 0; d.y = 2.5; d.vy = 0;
+      d.mesh.position.set(d.x, 2.5, 2.62);
+      d.mesh.scale.set(0.0001, 0.0001, 0.0001);
+      if (d.t >= 0) d.mesh.scale.set(0.7, 2.2, 0.7);
+    }
+  }
+  for (const r of dripRings) {
+    r.t += dt * 2.6;
+    if (r.t < 1) {
+      const s = 1 + r.t * 8;
+      r.mesh.scale.setScalar(s);
+      r.mesh.material.opacity = (1 - r.t) * 0.5;
+    } else {
+      r.mesh.material.opacity = 0;
+    }
+  }
+  // 雨
+  rainMat.uniforms.uTime.value = t;
+  rippleMat.uniforms.uTime.value = t;
+  mist.position.x = Math.sin(t * 0.05) * 0.4;
+  mist.position.z = Math.cos(t * 0.04) * 0.4;
+}
+
+/* ---------------------------------------------------------------------
+   10. 入场组装动画 / 主循环
+   ------------------------------------------------------------------ */
+const INTRO = {
+  t: 0,
+  dur: 4.4,
+  started: false,
+  items: [],
+  camFrom: new THREE.Vector3(16.9, 14.6, 18.8),
+  camTo: new THREE.Vector3(14.7, 13.1, 16.4),
+  /* 竖屏（手机）时按比例后退，保证整座微缩模型都在画面里 */
+  portraitK: Math.max(1, Math.min(1.28, 1 + (1 - Math.max(0.34, window.innerWidth / Math.max(1, window.innerHeight))) * 0.42))
+};
+function collectAssembly() {
+  const center = new THREE.Vector3(0.2, 1.0, 0.2);
+  const units = [];
+  for (const child of scene.children) {
+    if (child.isLight || child.userData.noAssemble) continue;
+    if (child === storefront) {
+      for (const sub of storefront.children) {
+        if (sub.isLight) continue;
+        units.push(sub);
+      }
+    } else {
+      units.push(child);
+    }
+  }
+  units.forEach((u, i) => {
+    const d = u.getWorldPosition(new THREE.Vector3()).distanceTo(center);
+    u.userData._y0 = u.position.y;
+    u.userData._delay = clamp(d / 10, 0, 1) * 1.5 + i * 0.012;
+    u.userData._rise = 1.7 + Math.min(d * 0.12, 0.8);
+    INTRO.items.push(u);
+  });
+}
+collectAssembly();
+
+const fadeEl = document.getElementById('fade');
+setTimeout(() => { fadeEl.style.opacity = '0'; }, 260);
+
+const clock = new THREE.Clock();
+let elapsed = 0;
+
+function animate() {
+  const dt = Math.min(clock.getDelta(), 0.05);
+  elapsed += dt;
+
+  if (!INTRO.started) {
+    INTRO.started = true;
+    controls.enabled = false;
+  }
+  // 入场
+  if (INTRO.t < 6.5) {
+    INTRO.t += dt;
+    const camE = smooth(INTRO.t / 4.6);
+    /* 竖屏外推：以 target 为中心把机位整体拉远，保证整座模型入画 */
+    const k0 = INTRO.portraitK;
+    camera.position.copy(controls.target).addScaledVector(
+      INTRO.camFrom.clone().sub(controls.target).lerp(INTRO.camTo.clone().sub(controls.target), camE), k0);
+    controls.target.lerp(new THREE.Vector3(0.15, 0.9, 0.15), dt * 2);
+    for (const u of INTRO.items) {
+      const k = clamp((INTRO.t - 0.55 - u.userData._delay) / 1.25, 0, 1);
+      const e = k < 0.5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 2;  // easeInOutCubic
+      u.position.y = u.userData._y0 - (1 - e) * u.userData._rise;
+      u.visible = k > 0.001;
+    }
+    const op = smooth((INTRO.t - 2.4) / 2.6);
+    rainMat.uniforms.uOpacity.value = 0.13 * op;
+    rippleMat.uniforms.uOpacity.value = 0.4 * op;
+    mist.material.opacity = 0.07 * op;
+  } else if (controls.enabled === false) {
+    controls.enabled = true;
+  }
+
+  updateDynamics(elapsed, dt);
+  gradePass.uniforms.uTime.value = elapsed;
+
+  controls.update();
+  composer.render();
+}
+renderer.setAnimationLoop(animate);
+
+/* 尺寸变化 */
+function onResize() {
+  const w = window.innerWidth, h = window.innerHeight;
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+  renderer.setSize(w, h);
+  composer.setSize(w, h);
+  bloom.setSize(w, h);
+  updateOutlineScale();
+
+  // 竖屏（手机）自动后退取景，避免模型被裁切；用户手动操作后不再干预
+  if (!userInteracted && camera.aspect < 0.98) {
+    const k = Math.max(1, Math.min(1.28, 1 + (1 - camera.aspect) * 0.42));
+    const d = Math.min(25.0 * k, 40);
+    const dir = new THREE.Vector3().subVectors(camera.position, controls.target).normalize();
+    camera.position.copy(controls.target).addScaledVector(dir, d);
+    controls.maxDistance = 40;
+    controls.update();
+  }
+}
+window.addEventListener('resize', onResize);
+onResize();
+
+/* 调试钩子：允许离屏截图时固定时间与机位 */
+window.__scene = {
+  scene, camera, renderer, controls, composer, THREE,
+  viewTo(px, py, pz, tx, ty, tz) {
+    camera.position.set(px, py, pz);
+    controls.target.set(tx, ty, tz);
+    controls.update();
+  },
+  pick(nx, ny) {
+    camera.updateMatrixWorld(true);
+    const rc = new THREE.Raycaster();
+    rc.setFromCamera(new THREE.Vector2(nx, ny), camera);
+    const hits = rc.intersectObjects(scene.children, true).filter(h => !h.object.isPoints && !h.object.isLine && !h.object.isSprite && h.object.visible).slice(0, 5);
+    return hits.map(h => {
+      let path = '', o = h.object, guard = 0;
+      while (o && guard++ < 4) { path = (o.name || o.type) + '/' + path; o = o.parent; }
+      return path + ' @' + h.point.x.toFixed(2) + ',' + h.point.y.toFixed(2) + ',' + h.point.z.toFixed(2) + ' d' + h.distance.toFixed(1);
+    });
+  },
+
+  setTime(t) { elapsed = t; updateDynamics(t, 0.016); },
+  setRain(on) { rainMat.uniforms.uOpacity.value = on ? 0.13 : 0; rippleMat.uniforms.uOpacity.value = on ? 0.4 : 0; },
+  finishIntro() {
+    INTRO.t = 7;
+    for (const u of INTRO.items) { u.position.y = u.userData._y0; u.visible = true; }
+    camera.position.copy(controls.target).addScaledVector(INTRO.camTo.clone().sub(controls.target), INTRO.portraitK);
+    controls.enabled = true;
+    rainMat.uniforms.uOpacity.value = 0.13;
+    rippleMat.uniforms.uOpacity.value = 0.4;
+    mist.material.opacity = 0.07;
+  }
+};
+</script>
+</body>
+</html>
