@@ -6,7 +6,7 @@
 
 ## 在线预览
 
-- GitHub Pages：`https://vexelraven.github.io/rainy-mart-toon/rainy-mart.html`
+- GitHub Pages：`https://vexelraven.github.io/rainy-mart-toon/`（入口自动跳转到场景页）
 - 本地：直接双击 `rainy-mart.html`（需要联网加载 CDN 上的 three.js）
 
 ## 操作
